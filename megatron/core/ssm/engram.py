@@ -462,12 +462,16 @@ class EngramLayer(MegatronModule):
             ResidualSchemeAdapter(config, layer_number) if residual_scheme_active(config) else None
         )
         self._depth_state = None
-        if self.branch_gates:
+        # Under Linear Depth Memory (no streams: an mHC checkpoint converted by mhc_to_ldm.py) every stream's gate
+        # query is the layer input and the layer writes the mean of its n gated outputs -- the averaged gates; with
+        # all n gates alike that is the single-gate layer.
+        self._branch_mean = self.branch_gates and bool(getattr(config, "depth_memory", False))
+        if self.branch_gates and not self._branch_mean:
             from megatron.core.transformer.mhc import MHCMixer
 
             mixer = getattr(self.residual_scheme, "mhc_mixer", None)
             if not isinstance(mixer, MHCMixer) or config.mhc_lerp:
-                raise ValueError("engram_branch_gates needs dense mHC without mhc_lerp")
+                raise ValueError("engram_branch_gates needs dense mHC without mhc_lerp, or depth_memory")
             if self.cp_group is not None:
                 raise NotImplementedError("engram_branch_gates with context parallelism")
 
@@ -802,7 +806,9 @@ class EngramLayer(MegatronModule):
         if self.residual_scheme is not None:
             hidden_states, ctx = self.residual_scheme.read(hidden_states, self._depth_state)
         h = gather_replicated_input(hidden_states, self.config, self.tp_group)  # [s, b, h]
-        if self.branch_gates:  # one query per mHC stream: [s, b, n, h]
+        if self._branch_mean:  # depth memory: the input stands in for every stream (query_mix stays in the graph)
+            h = self._branch_queries(h, h.unsqueeze(-2).expand(*h.shape[:-1], self.n_gates, h.shape[-1]))
+        elif self.branch_gates:  # one query per mHC stream: [s, b, n, h]
             h = self._branch_queries(h, gather_replicated_input(ctx[0], self.config, self.tp_group))
         input_ids = self._input_ids
         if self.cp_group is not None and packed_seq_params is not None:
@@ -824,7 +830,9 @@ class EngramLayer(MegatronModule):
         scale = engram_output_scale(self.config, self.layer_number)
         if scale != 1.0:
             y = y * scale
-        if self.branch_gates:
+        if self._branch_mean:
+            y = y.mean(dim=-2)
+        elif self.branch_gates:
             return self.residual_scheme.write_streams(y, ctx)
         if self.residual_scheme is not None:
             return self.residual_scheme.write(y, ctx, self._depth_state, self.layer_number)

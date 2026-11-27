@@ -202,3 +202,52 @@ class TestEngramBranchGates:
         layer.set_input_ids(ids)
         layer(x).square().sum().backward()
         assert layer.gate_terms.logit_scale.grad.abs().sum() > 0
+
+
+@pytest.mark.parametrize("query", ["read", "learned"])
+def test_depth_memory_averages_the_gates(query):
+    """Under Linear Depth Memory (an mHC checkpoint converted by mhc_to_ldm.py) the n gates read the layer input
+    and the layer writes the mean of their outputs: with every gate a copy of stream 0's, the model with per-stream
+    gates equals the one without them; distinct gates change it."""
+    from megatron.core.models.hybrid.hybrid_layer_specs import hybrid_stack_spec
+    from megatron.core.models.hybrid.hybrid_model import HybridModel
+
+    Utils.initialize_model_parallel(1, 1)
+    try:
+        def model(**kw):
+            torch.manual_seed(0)
+            model_parallel_cuda_manual_seed(123)
+            config = TransformerConfig(
+                num_layers=3, hidden_size=HIDDEN, num_attention_heads=4, ffn_hidden_size=128,
+                use_cpu_initialization=True, hidden_dropout=0.0, attention_dropout=0.0, normalization="RMSNorm",
+                add_bias_linear=False, gated_linear_unit=True, activation_func=torch.nn.functional.silu,
+                is_hybrid_model=True, depth_memory=True, depth_memory_impl="torch", depth_memory_groups=4,
+                depth_memory_key_dim=8, depth_memory_hidden_dim=16, mhc_expansion_rate=N,
+                engram_ngram_orders=[2, 3], engram_num_heads=2, engram_table_size=1000, engram_embed_dim=16,
+                engram_gate_signed_sqrt=True, engram_conv_prenorm=True, **kw)
+            return HybridModel(config=config, hybrid_stack_spec=hybrid_stack_spec, vocab_size=128,
+                               max_sequence_length=16, hybrid_layer_pattern="*N-",
+                               position_embedding_type="rope", share_embeddings_and_output_weights=False).cuda()
+
+        base = model()
+        with torch.no_grad():
+            for n, p in base.named_parameters():
+                if ".table" in n or "conv1d" in n:
+                    p.normal_(std=0.3)
+        gated = model(engram_branch_gates=True, engram_branch_query=query)
+        missing, unexpected = gated.load_state_dict(base.state_dict(), strict=False)
+        assert not unexpected, unexpected
+        engram = next(m for m in gated.modules() if isinstance(m, EngramLayer))
+        assert engram._branch_mean
+        for name in ("key_proj", "hidden_norm", "key_norm"):
+            for extra in getattr(engram, name + "_extra"):
+                extra.load_state_dict(getattr(engram, name).state_dict())
+        ids = torch.randint(0, 128, (2, 16), device="cuda")
+        pos = torch.arange(16, device="cuda").unsqueeze(0).expand(2, -1)
+        with torch.no_grad():
+            ref = base(ids, position_ids=pos, attention_mask=None)
+            torch.testing.assert_close(gated(ids, position_ids=pos, attention_mask=None), ref, rtol=1e-5, atol=1e-5)
+            engram.key_proj_extra[0].weight.normal_(std=0.3)
+            assert not torch.allclose(gated(ids, position_ids=pos, attention_mask=None), ref, rtol=1e-4, atol=1e-4)
+    finally:
+        Utils.destroy_model_parallel()
