@@ -61,6 +61,21 @@ def bad_saved_activations(output_tensor, limit: int = MAX_NODES) -> list[tuple[i
     return found
 
 
+def _readable(param) -> bool:
+    """Whether a parameter's memory may be read. Megatron-FSDP frees the unsharded parameter
+    storage after the forward (resize to 0) while the parameter keeps its shape, so a kernel on it
+    reads a dangling address: the reverse scan with torch.isfinite (an abs kernel) hit a CUDA MMU
+    fault on 3 of 5 NaN events at 72.9k (2026-11-28) and killed the report with the process."""
+    tensor = getattr(param, "_local_tensor", param)
+    if not torch.is_tensor(tensor) or tensor.numel() == 0:
+        return False
+    try:
+        needed = (tensor.storage_offset() + tensor.numel()) * tensor.element_size()
+        return tensor.untyped_storage().nbytes() >= needed and tensor.data_ptr() != 0
+    except Exception:
+        return False
+
+
 def report(output_tensor, loss_mask, model=None, rank: int = 0) -> list[str]:
     """The lines naming the NaN source. Pure: returns text, prints nothing, so it is testable.
 
@@ -92,14 +107,21 @@ def report(output_tensor, loss_mask, model=None, rank: int = 0) -> list[str]:
         return lines
     bad_params: list[str] = []
     scan_error = None
+    skipped = 0
     try:
         for name, param in reversed(list(model.named_parameters())):
-            if param.numel() and not torch.isfinite(param).all():
+            if not _readable(param):
+                skipped += 1
+                continue
+            tensor = getattr(param, "_local_tensor", param)
+            if not torch.isfinite(tensor).all():
                 bad_params.append(name)
                 if len(bad_params) >= 8:
                     break
-    except Exception as err:  # a sharded/DTensor parameter that isfinite cannot reduce over
+    except Exception as err:  # a parameter that isfinite cannot reduce over
         scan_error = err
+    if skipped:
+        lines.append(f"[rank{rank}] parameter scan: {skipped} parameter(s) with freed storage skipped")
     if bad_params:
         lines.append(
             f"[rank{rank}] non-finite PARAMETERS (reverse order, closest to the loss first): "

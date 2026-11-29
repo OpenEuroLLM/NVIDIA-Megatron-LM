@@ -2824,6 +2824,16 @@ def _add_diagnostics_args(parser):
                             'Unlike --diag-nonfinite, which scans weights and gradients at the '
                             'diagnostics interval, this reports at the moment of failure and '
                             'includes the activations of the failing rank.')
+    group.add_argument('--nan-watch', action='store_true',
+                       help='Watch every decoder layer (and its direct children, see '
+                            '--nan-watch-depth) for non-finite outputs on the device, without a host '
+                            'sync: each output is summed into its own fp32 slot, and the slots are only '
+                            'read when a rank\'s loss is NaN, which then names the first non-finite '
+                            'module in forward order (megatron/training/nan_watch.py). Unlike '
+                            '--nan-trace it sees inside recomputed layers.')
+    group.add_argument('--nan-watch-depth', type=int, default=1,
+                       help='Module depth below a decoder layer that --nan-watch covers (0: the layers '
+                            'only; 1: also their direct children; each level adds kernels).')
     group.add_argument('--diag-norm-gains', action='store_true',
                        help='Log mean/std/min/max of every RMSNorm/LayerNorm gain, per '
                             'layer. Norm gains get wd_mult=0 by default, so nothing '

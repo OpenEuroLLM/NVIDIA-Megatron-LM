@@ -101,6 +101,21 @@ def test_ordering_is_by_distance_from_the_loss():
     assert depths == sorted(depths), bad
 
 
+def test_parameter_with_freed_storage_is_skipped_not_read():
+    """Megatron-FSDP frees the unsharded parameter storage after the forward while the parameter
+    keeps its shape; reading it (torch.isfinite) MMU-faulted the NaN report on 3 of 5 events."""
+    model = torch.nn.Sequential(torch.nn.Linear(4, 4), torch.nn.Linear(4, 4))
+    with torch.no_grad():
+        model[0].weight.untyped_storage().resize_(0)
+    assert not nan_trace._readable(model[0].weight)
+    assert nan_trace._readable(model[1].weight)
+    x = torch.ones(4, requires_grad=True)
+    out = _PoisonSaved.apply(x).sum()
+    text = "\n".join(nan_trace.report(out, torch.ones(4), model=model))
+    assert "freed storage skipped" in text, text
+    assert "all parameters finite" in text, text
+
+
 if __name__ == "__main__":  # runnable in the training container, which has torch but no pytest
     tests = [(name, obj) for name, obj in sorted(globals().items())
              if name.startswith("test_") and callable(obj)]
