@@ -3155,6 +3155,51 @@ def _debug_host_tensors(tag):
         print(f"[host-tensors {tag}] no pinned allocator stats: {exc}", flush=True)
 
 
+_ROUTER_BUFFERS: dict = {}
+
+
+def _snapshot_router_buffers(model):
+    """Copies of the router state finalize_model_grads updates once per step inside the
+    forward-backward loop (expert bias, quantile-balancing beta, routed-residual bias), so a
+    --rerun-mode retry_transient rerun does not route with, and update again from, the bias the
+    failed pass already moved. The tensor list is found once per model."""
+    key = id(model[0])
+    if key not in _ROUTER_BUFFERS:
+        tensors = []
+        for model_chunk in model:
+            for module in model_chunk.modules():
+                for attr in ("expert_bias", "qb_beta", "route_bias"):
+                    value = getattr(module, attr, None)
+                    if torch.is_tensor(value):
+                        tensors.append(value)
+        _ROUTER_BUFFERS[key] = tensors
+    tensors = _ROUTER_BUFFERS[key]
+    return tensors, [t.detach().clone() for t in tensors]
+
+
+def _restore_for_rerun(router_snapshot, diagnostics, iteration):
+    """Before an in-place rerun of a step: router biases back to their values at the step's start,
+    and the per-step logging accumulators cleared (the failed pass would be counted twice and
+    carry its NaNs into the logged means)."""
+    tensors, copies = router_snapshot
+    with torch.no_grad():
+        for tensor, copy in zip(tensors, copies):
+            tensor.copy_(copy)
+    get_moe_metrics_tracker().clear()
+    from megatron.core.transformer.moe import moe_utils
+
+    moe_utils.clear_expert_utilization_tracker()
+    moe_utils.clear_router_stats_tracker()
+    moe_utils.clear_expert_viability_tracker()
+    OutputZLossLoggingHelper.clean_loss_in_tracker()
+    arch_metrics.clear()
+    if diagnostics is not None and iteration is not None:
+        diagnostics.begin_step(iteration)
+    from megatron.core.ssm import engram_sharded
+
+    engram_sharded.PENDING_STEP_LOOKUPS.clear()
+
+
 def train_step(forward_step_func, data_iterator, model, optimizer, opt_param_scheduler, config, forward_backward_func, iteration=None, pg_collection: Optional[ProcessGroupCollection | MultiModuleProcessGroupCollection] = None, p2p_communicator: Optional[P2PCommunicator] = None):
     """Single training step.
 
@@ -3196,7 +3241,18 @@ def train_step(forward_step_func, data_iterator, model, optimizer, opt_param_sch
                                      (iteration + 1) % args.save_wgrads_interval == 0)
     save_dgrads_in_this_iteration = (args.save_dgrads_interval is not None and
                                      (iteration + 1) % args.save_dgrads_interval == 0)
+    # --rerun-mode retry_transient: finalize_model_grads (inside the forward-backward) updates the
+    # router biases from the step's routing; a rerun must start from the values before the failed pass
+    retry_transient = rerun_state_machine.get_mode() == RerunMode.RETRY_TRANSIENT
+    router_snapshot = None
+    rerun_pass = 0
     while rerun_state_machine.should_run_forward_backward(data_iterator):
+        if retry_transient:
+            if rerun_pass == 0:
+                router_snapshot = _snapshot_router_buffers(model)
+            else:
+                _restore_for_rerun(router_snapshot, diagnostics, iteration)
+            rerun_pass += 1
         if config.tweo_loss_coeff != 0:
             interval = config.tweo_diagnostics_interval
             TWEOState.reset(collect=interval > 0 and (iteration + 1) % interval == 0)
