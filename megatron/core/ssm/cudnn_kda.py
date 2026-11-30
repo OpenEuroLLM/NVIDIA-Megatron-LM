@@ -34,7 +34,7 @@ import torch
 HEAD_DIM = 128
 _LOCK = threading.Lock()
 _MODS = None
-_ZEROS = {}  # (device, numel) -> a zero fp32 buffer (the kernels' zero initial state / final-state gradient)
+_ZEROS = {}  # device -> one zero fp32 buffer, grown to the largest request (zero initial state / final-state gradient)
 _ORIGINAL_CHUNK_KDA = None
 
 
@@ -98,11 +98,12 @@ def is_available(device=None) -> bool:
 
 
 def _zeros(device, numel: int) -> torch.Tensor:
-    key = (device, numel)
-    buf = _ZEROS.get(key)
-    if buf is None:
-        buf = _ZEROS[key] = torch.zeros(numel, dtype=torch.float32, device=device)
-    return buf
+    """A zero fp32 buffer of at least ``numel`` elements: one per device, grown to the largest document count seen
+    (one per distinct count accumulated memory with every new packing)."""
+    buf = _ZEROS.get(device)
+    if buf is None or buf.numel() < numel:
+        buf = _ZEROS[device] = torch.zeros(numel, dtype=torch.float32, device=device)
+    return buf[:numel]
 
 
 def kda_fwd(q, k, v, g, beta, cu_seqlens, scale: float) -> torch.Tensor:
