@@ -194,6 +194,25 @@ def test_inject_poisons_one_module_in_one_forward(monkeypatch=None):
     watch.remove()
 
 
+def test_inject_several_forwards():
+    import os
+
+    os.environ["NAN_WATCH_INJECT"] = "decoder.layers.0.mlp:0:1+2"
+    try:
+        model = _model()
+        watch = nan_watch.NanWatch(model, depth=1)
+    finally:
+        del os.environ["NAN_WATCH_INJECT"]
+    x = torch.randn(2, 16, 8, device=_DEVICE)
+    finite = []
+    for _ in range(3):
+        watch.arm()
+        finite.append(bool(torch.isfinite(model(x)).all()))
+        watch.disarm()
+    assert finite == [False, False, True], finite
+    watch.remove()
+
+
 if __name__ == "__main__":
     tests = [(name, obj) for name, obj in sorted(globals().items())
              if name.startswith("test_") and callable(obj)]

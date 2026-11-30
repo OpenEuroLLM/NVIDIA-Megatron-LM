@@ -20,8 +20,8 @@ Engram, mHC, norms), the final norm and the output layer -- a few hundred kernel
 ``arm()`` at the start of each forward step and ``disarm()`` once its loss is checked, so the
 recompute in the backward does not overwrite the forward's values.
 
-Test hook: ``NAN_WATCH_INJECT=<module name suffix>:<rank>:<forward>`` makes that module's output
-non-finite from the middle token on, on that rank in its <forward>-th armed forward (1-based), the
+Test hook: ``NAN_WATCH_INJECT=<module name suffix>:<rank>:<forward>[+<forward>...]`` makes that module's
+output non-finite from the middle token on, on that rank in its <forward>-th armed forward (1-based), the
 shape of the production events -- for end-to-end tests of the report and of --rerun-mode
 retry_transient. Unset in production.
 """
@@ -89,7 +89,8 @@ class NanWatch:
                 return
             if tensor.device != self.sums.device:
                 return
-            if self._inject is not None and self._inject == (slot, self.forwards, _rank()):
+            inject = self._inject
+            if inject is not None and inject[0] == slot and self.forwards in inject[1] and inject[2] == _rank():
                 output = _poison(output, tensor)
                 tensor = _first_tensor(output)
             torch.sum(
@@ -166,14 +167,15 @@ def _rank() -> int:
 
 
 def _parse_inject(spec, names):
-    """(slot, forward, rank) of NAN_WATCH_INJECT, or None."""
+    """(slot, {forwards}, rank) of NAN_WATCH_INJECT, or None. <forward> may be '25+26' (a
+    failure that repeats in the in-place rerun)."""
     if not spec:
         return None
     suffix, rank, forward = spec.rsplit(":", 2)
     slots = [slot for slot, name in enumerate(names) if name.endswith(suffix)]
     if len(slots) != 1:
         raise ValueError(f"NAN_WATCH_INJECT={spec!r} must match exactly one watched module: {slots}")
-    return slots[0], int(forward), int(rank)
+    return slots[0], {int(f) for f in forward.split("+")}, int(rank)
 
 
 def _poison(output, tensor):

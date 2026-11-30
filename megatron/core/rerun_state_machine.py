@@ -213,6 +213,12 @@ class RerunStateMachine:
         self.logged_sdc_enabled: bool = False
         # RETRY_TRANSIENT: steps rerun in place that passed on the rerun, in this job
         self.retries: int = 0
+        # RETRY_TRANSIENT: a result that fails again in the rerun skips the step (no optimizer
+        # update) instead of failing the job, at most this many times per job (0: always fatal)
+        self.skip_reproducible_max: int = 0
+        self.skips: int = 0
+        self.skip_requested: bool = False
+        self._skip_step: bool = False
 
         self.error_injector: RerunErrorInjector = error_injector or RerunErrorInjector()
         self.validation_counts: dict[Caller, int] = defaultdict(int)
@@ -324,6 +330,7 @@ class RerunStateMachine:
             self.checkpoint_requested = False
             self.restart_again_requested = False
             self.continue_requested = False
+            self.skip_requested = False
             self.injected_result = None
             self.current_iteration += 1
             self.state = RerunState.INITIAL_RUN
@@ -355,8 +362,21 @@ class RerunStateMachine:
             # RETRY_TRANSIENT: every rank got through the rerun without a failed validation (a
             # failure there raises), so the step's gradients are the rerun's and training goes on.
             if self.mode == RerunMode.RETRY_TRANSIENT:
-                self.retries += 1
                 self.error_injector.injected_error_type = None
+                if self._reduce_any(self.skip_requested):
+                    # reproducible: skip this step's optimizer update (train_step reads
+                    # consume_skip_step()), the data stays consumed
+                    self.skips += 1
+                    self._skip_step = True
+                    if safe_get_rank() == 0:
+                        logger.warning(
+                            f"Iteration {self.current_iteration + 1}: the failure repeated in the "
+                            f"in-place rerun, SKIPPING the step's update ({self.skips} of "
+                            f"{self.skip_reproducible_max} skips allowed in this job)"
+                        )
+                    self.state = RerunState.NOT_RUNNING_YET
+                    return False
+                self.retries += 1
                 if safe_get_rank() == 0:
                     logger.warning(
                         f"Iteration {self.current_iteration + 1}: the in-place rerun passed "
@@ -752,6 +772,16 @@ class RerunStateMachine:
             self._log_validation_error_to_file(
                 status=RerunValidationStatus.FIRST_RERUN_REPRODUCIBLE, result=result, message=message
             )
+            if fatal and self.skips < self.skip_reproducible_max:
+                if not self.skip_requested:
+                    self.skip_requested = True
+                    logger.error(
+                        f"Rank {safe_get_rank()}, node {os.uname()[1]}, device "
+                        f"{torch.cuda.current_device()}, iteration {self.current_iteration + 1}: "
+                        f"Unexpected result {result} again in the in-place rerun "
+                        f"(message='{message}'): the step will be skipped"
+                    )
+                return
             self._raise_or_warn(result, message, fatal, " again in the in-place rerun")
             return
         self._log_validation_error_to_file(
@@ -767,6 +797,12 @@ class RerunStateMachine:
             f"iteration {self.current_iteration + 1}: Unexpected result {result} "
             f"(message='{message}'), will rerun the step in place"
         )
+
+    def consume_skip_step(self) -> bool:
+        """True once after a RETRY_TRANSIENT step whose failure repeated in the rerun and that is
+        to be skipped (no optimizer update; same on every rank)."""
+        skip, self._skip_step = self._skip_step, False
+        return skip
 
     def _raise_or_warn(self, result: Any, message: str, fatal: bool, where: str) -> None:
         full_message: str = (

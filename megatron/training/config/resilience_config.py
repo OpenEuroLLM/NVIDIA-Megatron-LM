@@ -26,6 +26,11 @@ class RerunStateMachineConfig:
     retry_transient: rerun a step whose validation failed (e.g. one rank's NaN loss) in place and
     continue when the rerun passes; a failure that repeats in the rerun is fatal."""
 
+    rerun_skip_reproducible_max: int = 0
+    """With rerun_mode retry_transient: a failure that repeats in the in-place rerun skips the
+    step (no optimizer update, data consumed) instead of failing the job, at most this many times
+    per job; 0 keeps such a failure fatal."""
+
     check_for_nan_in_loss: bool = True
     """Check for NaN in the loss."""
 

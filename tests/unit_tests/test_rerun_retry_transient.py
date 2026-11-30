@@ -145,6 +145,37 @@ def test_injected_transient_error_is_retried_every_time(_global_machine):
     assert machine.retries == 2
 
 
+def test_reproducible_failure_skips_the_step_within_the_budget(_global_machine):
+    machine = _global_machine["machine"] = _machine()
+    machine.skip_reproducible_max = 1
+    data = RerunDataIterator(iter(range(10)))
+    assert _step(machine, data, iter([math.nan, math.nan])) == [0, 0]
+    assert machine.consume_skip_step() is True
+    assert machine.consume_skip_step() is False, "the skip is consumed once"
+    assert machine.skips == 1 and machine.retries == 0
+    assert machine.should_checkpoint_and_exit() == (False, False, 0)
+    assert _step(machine, data, iter([1.0])) == [1], "training goes on with the next batch"
+    assert machine.consume_skip_step() is False
+    # the budget is spent: the next reproducible failure is fatal again
+    with pytest.raises(RuntimeError, match="again in the in-place rerun"):
+        _step(machine, data, iter([math.nan, math.nan]))
+
+
+def test_skip_budget_zero_keeps_reproducible_failures_fatal(_global_machine):
+    machine = _global_machine["machine"] = _machine()
+    data = RerunDataIterator(iter(range(10)))
+    with pytest.raises(RuntimeError):
+        _step(machine, data, iter([math.nan, math.nan]))
+
+
+def test_transient_failure_does_not_spend_the_skip_budget(_global_machine):
+    machine = _global_machine["machine"] = _machine()
+    machine.skip_reproducible_max = 1
+    data = RerunDataIterator(iter(range(10)))
+    _step(machine, data, iter([math.nan, 1.0]))
+    assert machine.consume_skip_step() is False and machine.skips == 0 and machine.retries == 1
+
+
 def test_rng_state_is_restored_for_the_rerun(_global_machine):
     machine = _global_machine["machine"] = _machine()
     data = RerunDataIterator(iter(range(10)))

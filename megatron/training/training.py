@@ -3177,14 +3177,18 @@ def _snapshot_router_buffers(model):
     return tensors, [t.detach().clone() for t in tensors]
 
 
-def _restore_for_rerun(router_snapshot, diagnostics, iteration):
-    """Before an in-place rerun of a step: router biases back to their values at the step's start,
-    and the per-step logging accumulators cleared (the failed pass would be counted twice and
-    carry its NaNs into the logged means)."""
+def _restore_router_buffers(router_snapshot):
     tensors, copies = router_snapshot
     with torch.no_grad():
         for tensor, copy in zip(tensors, copies):
             tensor.copy_(copy)
+
+
+def _restore_for_rerun(router_snapshot, diagnostics, iteration):
+    """Before an in-place rerun of a step: router biases back to their values at the step's start,
+    and the per-step logging accumulators cleared (the failed pass would be counted twice and
+    carry its NaNs into the logged means)."""
+    _restore_router_buffers(router_snapshot)
     get_moe_metrics_tracker().clear()
     from megatron.core.transformer.moe import moe_utils
 
@@ -3436,7 +3440,17 @@ def train_step(forward_step_func, data_iterator, model, optimizer, opt_param_sch
         from megatron.training.checkpointing import _debug_optimizer_state
 
         _debug_optimizer_state(optimizer, f"before step {iteration + 1}", model)
-    update_successful, grad_norm, num_zeros_in_grad = optimizer.step()
+    if retry_transient and rerun_state_machine.consume_skip_step():
+        # the step's failure repeated in the in-place rerun (--rerun-skip-reproducible-max): no
+        # update. The rerun's finalize_model_grads moved the router biases again: put them back.
+        # Its gradients are zeroed at the next step's start.
+        _restore_router_buffers(router_snapshot)
+        from megatron.core.ssm import engram_sharded
+
+        engram_sharded.PENDING_STEP_LOOKUPS.clear()
+        update_successful, grad_norm, num_zeros_in_grad = False, None, None
+    else:
+        update_successful, grad_norm, num_zeros_in_grad = optimizer.step()
     if os.environ.get("MEGATRON_DEBUG_HOST_TENSORS") == "1" and iteration == args.iteration:
         _debug_host_tensors(f"after the first step ({iteration + 1})")
     if _debug_step:
