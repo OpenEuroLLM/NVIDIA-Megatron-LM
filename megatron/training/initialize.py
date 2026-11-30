@@ -21,6 +21,7 @@ from megatron.core.rerun_state_machine import (
     RerunDiagnostic,
     RerunErrorInjector,
     RerunMode,
+    get_rerun_state_machine,
     initialize_rerun_state_machine,
 )
 from megatron.core.transformer.custom_layers.batch_invariant_kernels import (
@@ -135,6 +136,9 @@ def initialize_megatron(
             error_injection_type=RerunDiagnostic(args.error_injection_type),
         ),
         result_rejected_tracker_filename=args.result_rejected_tracker_filename,
+    )
+    get_rerun_state_machine().skip_reproducible_max = int(
+        getattr(args, "rerun_skip_reproducible_max", 0) or 0
     )
 
     if args.batch_invariant_mode:

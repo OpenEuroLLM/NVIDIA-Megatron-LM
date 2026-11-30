@@ -56,7 +56,7 @@ from megatron.core.utils import (
 )
 from megatron.training import get_args, get_timers, inprocess_restart
 from megatron.training import packed_doc_attention as pda
-from megatron.training import pretrain, print_rank_0, set_startup_timestamps
+from megatron.training import nan_trace, nan_watch, pretrain, print_rank_0, set_startup_timestamps
 from megatron.training.argument_utils import (
     hybrid_config_from_args,
     pretrain_cfg_container_from_args,
@@ -368,6 +368,20 @@ def loss_func(
     # Check individual rank losses are not NaN prior to DP all-reduce.
     rerun_state_machine = get_rerun_state_machine()
     if args.check_for_nan_in_loss_and_grad:
+        # --nan-trace: retrospective. Nothing is observed while training runs; when the loss is NaN
+        # this walks the autograd graph backwards over the activations already saved for the backward.
+        # Only the rank whose loss is NaN prints, since isnan(loss) is true only there.
+        watch = nan_watch.get()
+        if watch is not None:
+            watch.disarm()  # the recompute in the backward must not overwrite the forward's slots
+        if torch.isnan(loss):
+            rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
+            if watch is not None:
+                for line in watch.report(rank=rank):
+                    print(line, flush=True)
+            if args.nan_trace:
+                for line in nan_trace.report(output_tensor, loss_mask, model=model, rank=rank):
+                    print(line, flush=True)
         rerun_state_machine.validate_result(
             result=loss,
             rejection_func=torch.isnan,
@@ -493,6 +507,14 @@ def forward_step(data_iterator, model: HybridModel, return_schedule_plan: bool =
         )
 
     timers('batch-generator').stop()
+
+    if get_args().nan_watch:
+        # device-side finiteness slots per layer, read only on a NaN loss (loss_func)
+        nan_watch.install(
+            model,
+            depth=get_args().nan_watch_depth,
+            capture_dir=getattr(get_args(), "nan_watch_capture_dir", None),
+        ).arm()
 
     with stimer:
         if return_schedule_plan:

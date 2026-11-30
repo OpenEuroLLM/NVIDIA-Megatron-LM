@@ -47,6 +47,7 @@ from megatron.core.utils import get_pg_rank, get_pg_size, unwrap_model
 
 from ..core.dist_checkpointing.utils import _clean_metadata_for_serialization
 from . import ft_integration, wandb_utils
+from . import host_gc
 from .async_utils import get_save_and_finalize_callbacks, is_empty_async_queue, schedule_async_save
 from .global_vars import get_args
 from .one_logger_utils import on_save_checkpoint_start, on_save_checkpoint_success
@@ -734,6 +735,15 @@ def save_checkpoint(
     start_ckpt = time()
     args = get_args()
 
+    # Host-RAM release immediately before a checkpoint save (--gc-before-save).
+    # Why: the v4b main run was killed twice by the host OOM killer at a 1000-step save (pjob .2407 at
+    # 57000, pjob .2470 at 59000). This covers non-persistent saves too: the 59000 OOM happened while
+    # the rolling save of that same iteration was in flight, so gating on persistent saves only would
+    # have missed it. gc.collect() frees unreachable objects and malloc_trim(0) returns the freed glibc
+    # arenas to the OS; it cannot free memory held live by the dataloader workers.
+    if getattr(args, 'gc_before_save', False):
+        print_rank_0(host_gc.gc_and_trim('before_save'))
+
     if args.async_save and not is_empty_async_queue():
         print_rank_0(
             'WARNING: Starting a checkpoint save before previous has finished. Consider increasing the checkpoint interval.'
@@ -991,7 +1001,9 @@ def save_checkpoint(
 
             if ckpt_format == 'fsdp_dtensor':
                 _save_phase("generate_state_dict")
-                state_dict = preprocess_fsdp_dtensor_state_dict(args, state_dict, model[0])
+                state_dict = preprocess_fsdp_dtensor_state_dict(
+                    args, state_dict, model[0], for_save=True
+                )
                 state_dict, _ = pack_fsdp_dtensor_optimizer_scalars(state_dict)
                 _save_phase("preprocess_fsdp_dtensor_state_dict")
 
@@ -1938,8 +1950,11 @@ def pack_fsdp_dtensor_optimizer_scalars(state_dict, checkpoint_keys=None):
             meta_blob = None
             if isinstance(group_meta, dict):
                 groups, index, param_group = [], {}, {}
+                by_id = {}  # the parameters of one group share its meta object: pickle it once
                 for name, meta in group_meta.items():
-                    blob = pickle.dumps(meta)
+                    blob = by_id.get(id(meta))
+                    if blob is None:
+                        blob = by_id[id(meta)] = pickle.dumps(meta)
                     if blob not in index:
                         index[blob] = len(groups)
                         groups.append(meta)
@@ -2038,7 +2053,71 @@ def _restore_loaded_scalars(raw, loaded):
                 raw[i] = src
 
 
-def preprocess_fsdp_dtensor_state_dict(args, raw_state_dict, model):
+def preprocess_fsdp_dtensor_state_dict(args, raw_state_dict, model, for_save: bool = False):
+    """The checkpoint layout of an fsdp_dtensor state dict (SwiGLU fc1 split, expert keys, uneven DTensor
+    metadata). ``for_save``: reuse the splits and the chunk metadata of the previous save (the layout is the
+    same every time; MEGATRON_FSDP_SAVE_CACHE=0 turns it off)."""
+    from megatron.core.transformer.fsdp_dtensor_checkpoint import save_cache_active
+
+    if for_save:
+        with save_cache_active():
+            out = _preprocess_fsdp_dtensor_state_dict(args, raw_state_dict, model, True)
+        if os.environ.get("MEGATRON_FSDP_SAVE_CACHE_VERIFY", "0") == "1":
+            # the uncached layout of the same state, compared item by item (every rank: the metadata gather of
+            # the reference is a collective)
+            ref = _preprocess_fsdp_dtensor_state_dict(args, raw_state_dict, model, False)
+            _verify_same_layout(out, ref)
+        return out
+    return _preprocess_fsdp_dtensor_state_dict(args, raw_state_dict, model, False)
+
+
+def _verify_same_layout(cached, ref):
+    """MEGATRON_FSDP_SAVE_CACHE_VERIFY: the cached save layout equals the uncached one -- the same keys, equal
+    tensor values (local shards), global shapes and chunk offsets, equal non-tensor leaves. Raises otherwise."""
+    from torch.distributed._tensor import DTensor
+
+    def leaves(d, prefix=()):
+        if isinstance(d, dict):
+            for k, v in d.items():
+                yield from leaves(v, prefix + (str(k),))
+        else:
+            yield prefix, d
+
+    a, b = dict(leaves(cached)), dict(leaves(ref))
+    if a.keys() != b.keys():
+        raise RuntimeError(
+            f"save-cache verify: keys differ (only cached {sorted(a.keys() - b.keys())[:5]}, "
+            f"only reference {sorted(b.keys() - a.keys())[:5]})"
+        )
+    n_tensors = 0
+    for key, x in a.items():
+        y = b[key]
+        if isinstance(x, torch.Tensor) or isinstance(y, torch.Tensor):
+            xl = x.to_local() if isinstance(x, DTensor) else x
+            yl = y.to_local() if isinstance(y, DTensor) else y
+            same = type(x) is type(y) and tuple(x.shape) == tuple(y.shape) and torch.equal(xl, yl)
+            if same and isinstance(x, DTensor):
+                cx = x.__create_chunk_list__() if hasattr(x._local_tensor, "__create_chunk_list__") else None
+                cy = y.__create_chunk_list__() if hasattr(y._local_tensor, "__create_chunk_list__") else None
+                if (cx is None) != (cy is None):
+                    same = False
+                elif cx is not None:
+                    same = [tuple(c.offsets) for c in cx] == [tuple(c.offsets) for c in cy] and [
+                        tuple(c.sizes) for c in cx
+                    ] == [tuple(c.sizes) for c in cy]
+            n_tensors += 1
+        else:
+            try:
+                same = bool(x == y)
+            except Exception:  # an object without a plain equality (e.g. an array): not part of the layout
+                same = True
+        if not same:
+            raise RuntimeError(f"save-cache verify: {'.'.join(key)} differs between the cached and uncached layout")
+    if not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0:
+        print(f"save-cache verify: OK ({n_tensors} tensors, {len(a)} leaves)", flush=True)
+
+
+def _preprocess_fsdp_dtensor_state_dict(args, raw_state_dict, model, for_save):
     state_dict = raw_state_dict.copy()
     handle_fp8_extra_state_case(state_dict['model'])
     if args.swiglu:
@@ -2073,7 +2152,7 @@ def preprocess_fsdp_dtensor_state_dict(args, raw_state_dict, model):
             state_dict['model'] = model_state_dict
     if args.num_experts:
         state_dict['model'] = handle_experts_in_state_dict(state_dict['model'], args.num_experts)
-    preprocess_state_dict_for_uneven_dtensor(state_dict)
+    preprocess_state_dict_for_uneven_dtensor(state_dict, reuse_metadata=for_save)
 
     return state_dict
 

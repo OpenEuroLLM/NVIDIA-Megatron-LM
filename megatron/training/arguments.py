@@ -13,6 +13,7 @@ import types
 import torch
 
 from megatron.core.rerun_state_machine import RerunStateMachine
+from megatron.core import packed_doc_static
 from megatron.core.transformer import TransformerConfig
 from megatron.core.transformer.pipeline_parallel_layer_layout import PipelineParallelLayerLayout
 from megatron.core.transformer.cuda_graph_config import (
@@ -421,15 +422,24 @@ def _validate_packed_doc_attention(args):
     # The MoE router / preprocess partial graphs see the packed tokens only (a fixed [t, 1, h]),
     # never cu_seqlens: they are allowed; the attention / mixer layers are not.
     graph_modules = {str(getattr(m, 'name', m)) for m in (args.cuda_graph_modules or [])}
-    assert args.cuda_graph_impl == 'none' or (
-        args.cuda_graph_impl == 'local'
-        and graph_modules
-        and graph_modules <= {'moe_router', 'moe_preprocess'}
+    # With PACKED_DOC_STATIC_SEGMENTS the cu_seqlens tensor keeps a fixed length (N + 1 entries per
+    # sample, micro_batch_size * N + 1 merged), so whole-layer capture no longer needs a recapture
+    # per step: allow the empty module scope (whole layer) in that mode.
+    static_cu_seqlens = packed_doc_static.STATIC_SEGMENTS > 0
+    assert (
+        args.cuda_graph_impl == 'none'
+        or (
+            args.cuda_graph_impl == 'local'
+            and graph_modules
+            and graph_modules <= {'moe_router', 'moe_preprocess'}
+        )
+        or (args.cuda_graph_impl == 'local' and not graph_modules and static_cu_seqlens)
     ), (
         '--dataloader-inter-document-masking builds a cu_seqlens tensor whose length changes '
         'with the document count of every microbatch, which would force CUDA graph recapture '
-        'each step. Set --cuda-graph-impl none, or graph only the MoE router: '
-        '--cuda-graph-impl local --cuda-graph-modules moe_router moe_preprocess.'
+        'each step. Set --cuda-graph-impl none, graph only the MoE router '
+        '(--cuda-graph-impl local --cuda-graph-modules moe_router moe_preprocess), or set '
+        'PACKED_DOC_STATIC_SEGMENTS=N so cu_seqlens has a fixed length.'
     )
 
     # === ROPE VARIANTS =======================================================
@@ -2796,6 +2806,40 @@ def _add_diagnostics_args(parser):
                             'offending parameter names. Unlike '
                             '--check-for-nan-in-loss-and-grad this localises the '
                             'problem instead of only aborting on it.')
+    group.add_argument('--gc-before-save', action='store_true',
+                       help='Run gc.collect() and malloc_trim(0) immediately before every checkpoint '
+                            'save (persistent and non-persistent), so the save allocates on top of a '
+                            'smaller host footprint (megatron/training/host_gc.py). The v4b main run '
+                            'was OOM-killed by the host kernel at 1000-step saves. Off by default; '
+                            'costs a few seconds per save.')
+    group.add_argument('--gc-before-val', action='store_true',
+                       help='Run gc.collect() and malloc_trim(0) before validation, which allocates '
+                            'on top of the training footprint. Off by default.')
+    group.add_argument('--nan-trace', action='store_true',
+                       help='On a NaN loss, name the first module whose output went non-finite: '
+                            'print the bad module outputs in reverse (loss -> input), the origin in '
+                            'forward order, and a reverse scan of the parameters (see '
+                            'megatron/training/nan_trace.py). Counting hooks only, no retained '
+                            'references, so autograd retention and host memory are unchanged. '
+                            'Unlike --diag-nonfinite, which scans weights and gradients at the '
+                            'diagnostics interval, this reports at the moment of failure and '
+                            'includes the activations of the failing rank.')
+    group.add_argument('--nan-watch', action='store_true',
+                       help='Watch every decoder layer (and its direct children, see '
+                            '--nan-watch-depth) for non-finite outputs on the device, without a host '
+                            'sync: each output is summed into its own fp32 slot, and the slots are only '
+                            'read when a rank\'s loss is NaN, which then names the first non-finite '
+                            'module in forward order (megatron/training/nan_watch.py). Unlike '
+                            '--nan-trace it sees inside recomputed layers.')
+    group.add_argument('--nan-watch-capture-dir', type=str, default=None,
+                       help='With --nan-watch: after a NaN loss, the in-place rerun of the step '
+                            '(--rerun-mode retry_transient) saves the origin module\'s and its direct '
+                            'children\'s inputs, outputs and gathered parameters on the failing rank '
+                            'to this directory (nan_capture_r<rank>_f<forward>.pt, one per job), for an '
+                            'offline replay of the exact failing computation.')
+    group.add_argument('--nan-watch-depth', type=int, default=1,
+                       help='Module depth below a decoder layer that --nan-watch covers (0: the layers '
+                            'only; 1: also their direct children; each level adds kernels).')
     group.add_argument('--diag-norm-gains', action='store_true',
                        help='Log mean/std/min/max of every RMSNorm/LayerNorm gain, per '
                             'layer. Norm gains get wd_mult=0 by default, so nothing '
