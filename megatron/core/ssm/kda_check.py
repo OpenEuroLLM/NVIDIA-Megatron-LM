@@ -6,8 +6,9 @@ beta pass through an identity autograd function whose backward sees their gradie
 backward sees the upstream gradient. A call triggers when its output (forward) or any of these gradients (backward)
 holds a non-finite value or a spike: an absolute maximum above ``spike_factor`` times the largest one this process saw
 for that tensor during its first ``warmup`` calls. A trigger logs the layer, the iteration, the tensor and its first
-bad token, and (the first ``max_saves`` per rank) saves the call's inputs as the layer passed them, its keyword
-arguments, the upstream gradient and the gradients to <dir>/kda_<fwd|bwd>_it<iteration>_l<layer>_r<rank>_<n>.pt.
+bad token, and (the first ``max_saves`` per rank, within ``iterations`` if given) saves the flagged document's slice of
+the call's inputs as the layer passed them, its keyword arguments and the upstream gradient (the replay recomputes the
+gradients) to <dir>/kda_<fwd|bwd>_it<iteration>_l<layer>_r<rank>_<n>.pt.
 scripts/korbi/hybrid_speed/kda_check_replay.py replays such a file through fla, cuDNN and fla's fp32 recurrence.
 
 One host sync per call and tensor group: a debugging aid, off by default.
@@ -18,7 +19,7 @@ import sys
 
 import torch
 
-_CFG = {"dir": None, "spike_factor": 0.0, "warmup": 400, "max_saves": 2}
+_CFG = {"dir": None, "spike_factor": 0.0, "warmup": 400, "max_saves": 2, "iterations": None}
 _saves = 0
 _baseline = {}  # name -> [calls seen, running absmax during the warm-up]
 _ORIGINAL = None
@@ -30,7 +31,8 @@ def _iteration():
     try:
         from megatron.training.global_vars import get_args
 
-        return getattr(get_args(), "curr_iteration", None)
+        it = getattr(get_args(), "curr_iteration", None)
+        return None if it is None else it + 1  # the step number the training log prints
     except Exception:  # outside Megatron's training loop
         return None
 
@@ -72,15 +74,43 @@ def _inspect(tensors: dict):
     return hits
 
 
+def _document(rec, hits):
+    """(start, end) of the document holding the earliest flagged token (the whole row without cu_seqlens)."""
+    q = rec["inputs"]["q"]
+    T = q.shape[1]
+    tokens = [h[1][0] for h in hits.values() if h[1][0] is not None]
+    cu = rec["kwargs"].get("cu_seqlens")
+    if not tokens or cu is None:
+        return 0, T
+    t0 = min(tokens)
+    bounds = cu.tolist()
+    return next(((bounds[i], bounds[i + 1]) for i in range(len(bounds) - 1) if bounds[i] <= t0 < bounds[i + 1]),
+                (0, T))
+
+
 def _report(kind, rec, hits, extra):
+    """Log the trigger; save (within --linear-fla-kda-check-iterations, at most max_saves per rank) only the flagged
+    document: documents are independent, so its slice (cu_seqlens [0, L]) replays the call exactly."""
     global _saves
     path = None
-    if _saves < _CFG["max_saves"]:
+    its = _CFG["iterations"]
+    if _saves < _CFG["max_saves"] and (not its or rec["iteration"] in its):
+        a, b = _document(rec, hits)
+
+        def cut(x):
+            if torch.is_tensor(x) and x.dim() >= 2 and x.shape[1] == rec["inputs"]["q"].shape[1]:
+                return x[:, a:b].detach().cpu().clone()
+            return x.detach().cpu() if torch.is_tensor(x) else x
+
+        kwargs = {k: cut(v) for k, v in rec["kwargs"].items()}
+        if rec["kwargs"].get("cu_seqlens") is not None:
+            kwargs["cu_seqlens"] = torch.tensor([0, b - a], dtype=rec["kwargs"]["cu_seqlens"].dtype)
+        kwargs.pop("cu_seqlens_cpu", None)
         os.makedirs(_CFG["dir"], exist_ok=True)
         path = os.path.join(_CFG["dir"], f"kda_{kind}_it{rec['iteration']}_l{rec['layer']}_r{rec['rank']}_{_saves}.pt")
-        cpu = lambda d: {k: (v.detach().cpu() if torch.is_tensor(v) else v) for k, v in d.items()}  # noqa: E731
         torch.save({"kind": kind, "iteration": rec["iteration"], "layer": rec["layer"], "rank": rec["rank"],
-                    "hits": hits, "inputs": cpu(rec["inputs"]), "kwargs": cpu(rec["kwargs"]), **extra}, path)
+                    "hits": hits, "document": (a, b), "inputs": {k: cut(v) for k, v in rec["inputs"].items()},
+                    "kwargs": kwargs, **{k: cut(v) for k, v in extra.items()}}, path)
         _saves += 1
     print(f"[rank{rec['rank']}] kda_check {kind} iteration {rec['iteration']} layer {rec['layer']}: {hits}; "
           f"saved {path}", flush=True)
@@ -101,9 +131,7 @@ class _InTap(torch.autograd.Function):
         tensors["do"] = rec.get("do")
         hits = _inspect(tensors)
         if hits:
-            _report("bwd", rec, hits, {"do": rec.get("do").detach().cpu() if rec.get("do") is not None else None,
-                                        "grads": {k: v.detach().cpu() for k, v in tensors.items()
-                                                  if k != "do" and v is not None}})
+            _report("bwd", rec, hits, {"do": rec.get("do")})
         rec.pop("do", None)
         return (None,) + grads
 
@@ -131,18 +159,21 @@ def checked_chunk_kda(q, k, v, g, beta, **kwargs):
     o, state = _ORIGINAL(q=q, k=k, v=v, g=g, beta=beta, **kwargs)
     hits = _inspect({"o": o})
     if hits:
-        _report("fwd", rec, hits, {"o": o.detach().cpu()})
+        _report("fwd", rec, hits, {"o": o})
     if o.requires_grad:
         o = _OutTap.apply(rec, o)
     return o, state
 
 
-def install(check_dir: str, spike_factor: float = 0.0, warmup: int = 400, max_saves: int = 2) -> None:
-    """Wrap the chunk_kda that fla's Complex KDA layer calls (after a backend install; idempotent)."""
+def install(check_dir: str, spike_factor: float = 0.0, warmup: int = 400, max_saves: int = 2,
+            iterations=None) -> None:
+    """Wrap the chunk_kda that fla's Complex KDA layer calls (after a backend install; idempotent). ``iterations``:
+    save only within these (1-based, as logged); triggers elsewhere are logged."""
     global _ORIGINAL
     import fla.layers.complex_kda_layer as layer
 
-    _CFG.update(dir=check_dir, spike_factor=float(spike_factor or 0.0), warmup=int(warmup), max_saves=int(max_saves))
+    _CFG.update(dir=check_dir, spike_factor=float(spike_factor or 0.0), warmup=int(warmup), max_saves=int(max_saves),
+                iterations=set(int(i) for i in iterations) if iterations else None)
     if layer.chunk_kda is not checked_chunk_kda:
         _ORIGINAL = layer.chunk_kda
         layer.chunk_kda = checked_chunk_kda

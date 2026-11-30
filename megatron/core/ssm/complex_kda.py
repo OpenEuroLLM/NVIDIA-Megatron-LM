@@ -303,7 +303,8 @@ class ComplexKDA(_MegatronSelfAttentionAdapter):
             from megatron.core.ssm import kda_check
 
             kda_check.install(config.linear_fla_kda_check_dir,
-                              getattr(config, "linear_fla_kda_check_spike_factor", 0.0))
+                              getattr(config, "linear_fla_kda_check_spike_factor", 0.0),
+                              iterations=getattr(config, "linear_fla_kda_check_iterations", None))
         xsa = {"xsa": True} if getattr(config, "linear_xsa", False) else {}
         self.layer = ComplexKimiDeltaAttention(
             **xsa,

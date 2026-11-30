@@ -7,7 +7,7 @@ import torch
 from megatron.core.ssm import kda_check
 
 
-def _fake_chunk_kda(q, k, v, g, beta, **kwargs):
+def _fake_chunk_kda(q, k, v, g, beta, cu_seqlens=None, **kwargs):
     o = (q * k).sum(-1, keepdim=True) * v * torch.exp(g).mean(-1, keepdim=True) * beta.unsqueeze(-1)
     return o, None
 
@@ -22,7 +22,7 @@ def _inputs(seed=0, scale=1.0):
 def _setup(monkeypatch, tmp_path, factor=0.0, warmup=400):
     monkeypatch.setattr(kda_check, "_ORIGINAL", _fake_chunk_kda)
     monkeypatch.setattr(kda_check, "_CFG", {"dir": str(tmp_path), "spike_factor": factor, "warmup": warmup,
-                                            "max_saves": 2})
+                                            "max_saves": 2, "iterations": None})
     monkeypatch.setattr(kda_check, "_baseline", {})
     monkeypatch.setattr(kda_check, "_saves", 0)
 
@@ -53,6 +53,31 @@ def test_nonfinite_gradient_saves_call(monkeypatch, tmp_path):
     assert rec["hits"]["do"][0] == "non-finite" and rec["hits"]["do"][1] == (5, 1)
     torch.testing.assert_close(rec["inputs"]["q"], xs[0].detach())
     assert rec["kwargs"] == {"scale": 0.5} and torch.isnan(rec["do"][0, 5]).all()
+
+
+def test_saves_only_the_flagged_document(monkeypatch, tmp_path):
+    """With cu_seqlens the save holds the flagged document only (cu_seqlens [0, L]); iterations gate the saves."""
+    _setup(monkeypatch, tmp_path)
+    monkeypatch.setitem(kda_check._CFG, "iterations", {7})
+    monkeypatch.setattr(kda_check, "_iteration", lambda: 6)
+    xs = _inputs()
+    cu = torch.tensor([0, 3, 8])
+    w = torch.randn(1, 8, 2, 4)
+    w[0, 5] = float("nan")
+
+    def call():
+        o, _ = kda_check.checked_chunk_kda(q=xs[0], k=xs[1], v=xs[2], g=xs[3], beta=xs[4], cu_seqlens=cu)
+        torch.autograd.grad((o * w).sum(), xs)
+
+    call()  # iteration 6: logged, not saved
+    assert not list(tmp_path.iterdir())
+    monkeypatch.setattr(kda_check, "_iteration", lambda: 7)
+    call()
+    (f,) = tmp_path.iterdir()
+    rec = torch.load(f, weights_only=False)
+    assert rec["document"] == (3, 8) and rec["inputs"]["q"].shape[1] == 5
+    assert rec["kwargs"]["cu_seqlens"].tolist() == [0, 5] and rec["do"].shape[1] == 5
+    torch.testing.assert_close(rec["inputs"]["v"], xs[2].detach()[:, 3:8])
 
 
 def test_spike_after_warmup_saves_call(monkeypatch, tmp_path):

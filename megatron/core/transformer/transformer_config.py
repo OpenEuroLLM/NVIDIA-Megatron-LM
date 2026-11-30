@@ -966,6 +966,10 @@ class TransformerConfig(ModelParallelConfig):
     output or of a gradient exceeds this factor times the largest one of the process's first 400 calls (0: only
     non-finite values trigger)."""
 
+    linear_fla_kda_check_iterations: Optional[List[int]] = None
+    """With linear_fla_kda_check_dir: save captures only in these iterations (the step numbers the training log
+    prints); triggers in other iterations are only logged. None: every iteration (at most 2 saves per rank)."""
+
     linear_fla_torch_compile: bool = False
     """Wrap the FLA layer's forward in torch.compile to fuse the gate/projection
     epilogues that sit around the Triton kernel.
