@@ -180,3 +180,20 @@ def test_cp_matches_one_rank(world, lengths):
         print(f"cp world={world} lengths={lengths} rank {rank}: {errs}")
         for n, e in errs.items():
             assert e < 2e-2, (rank, n, e)
+
+
+def test_install_keeps_fla_decode():
+    """install() routes chunk mode only; decode stays on fla's recurrent kernel (faster) unless decode=True."""
+    import fla.layers.complex_kda_layer as layer
+
+    chunk0, recurrent0 = layer.chunk_kda, layer.fused_recurrent_kda
+    try:
+        cudnn_kda.install()
+        assert layer.chunk_kda is cudnn_kda.chunk_kda
+        assert layer.fused_recurrent_kda is recurrent0
+        assert cudnn_kda._ORIGINAL_FUSED_RECURRENT_KDA is recurrent0
+        cudnn_kda.install(decode=True)
+        assert layer.fused_recurrent_kda is cudnn_kda.fused_recurrent_kda
+        assert cudnn_kda._ORIGINAL_FUSED_RECURRENT_KDA is recurrent0
+    finally:
+        layer.chunk_kda, layer.fused_recurrent_kda = chunk0, recurrent0

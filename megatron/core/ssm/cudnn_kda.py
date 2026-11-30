@@ -19,7 +19,7 @@ an unrelated cudnn 1.28 python package that nothing in our stack imports. Cubins
 (``CUDNN_FRONTEND_CAKE_CACHE_DIR``, default ~/.cache).
 
 Covered: varlen / equal-length batches, initial / final state (chunked prefill), decode (fused_recurrent_kda's
-contract, :func:`fused_recurrent_kda`), fla's context parallelism (FLACPContext: a sequence spanning ranks continues
+contract, :func:`fused_recurrent_kda`; installed only on request: fla's recurrent kernel is faster), fla's context parallelism (FLACPContext: a sequence spanning ranks continues
 from the earlier ranks' state, the parity of the sign runs on across ranks). Outside the scope -- other GPUs than sm90,
 head dim != 128, non-bf16 q / k / v, GVA, in-kernel gates, CP with a state -- fla's own kernels run.
 """
@@ -370,15 +370,18 @@ def fused_recurrent_kda(q, k, v, g, beta, sign=None, scale=None, initial_state=N
 _ORIGINAL_FUSED_RECURRENT_KDA = None
 
 
-def install() -> None:
-    """Route fla's Complex KDA layer (chunk mode and decode) through :func:`chunk_kda` / :func:`fused_recurrent_kda`
-    (process-wide, idempotent)."""
+def install(decode: bool = False) -> None:
+    """Route fla's Complex KDA layer's chunk mode through :func:`chunk_kda` (process-wide, idempotent); decode through
+    :func:`fused_recurrent_kda` only with ``decode``: on H100 fla's recurrent kernel is 2x faster per decode step at
+    batch 1-16 (176 vs 351 us, 16 heads) and on par at 256."""
     global _ORIGINAL_CHUNK_KDA, _ORIGINAL_FUSED_RECURRENT_KDA
     import fla.layers.complex_kda_layer as layer
 
     if layer.chunk_kda is not chunk_kda:
         _ORIGINAL_CHUNK_KDA = layer.chunk_kda
         layer.chunk_kda = chunk_kda
-    if layer.fused_recurrent_kda is not fused_recurrent_kda:
+    if _ORIGINAL_FUSED_RECURRENT_KDA is None and layer.fused_recurrent_kda is not fused_recurrent_kda:
+        _ORIGINAL_FUSED_RECURRENT_KDA = layer.fused_recurrent_kda
+    if decode and layer.fused_recurrent_kda is not fused_recurrent_kda:
         _ORIGINAL_FUSED_RECURRENT_KDA = layer.fused_recurrent_kda
         layer.fused_recurrent_kda = fused_recurrent_kda
