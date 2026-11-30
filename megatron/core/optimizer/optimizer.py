@@ -904,6 +904,8 @@ class MixedPrecisionOptimizer(MegatronOptimizer):
             grad_norm = self.clip_grad_norm(self.config.clip_grad)
         if timers is not None:
             timers('optimizer-clip-main-grad').stop()
+        if _skip_nonfinite_grad_norm(grad_norm):
+            return False, grad_norm, None
 
         # Count the zeros in the grads.
         if timers is not None:
@@ -918,6 +920,19 @@ class MixedPrecisionOptimizer(MegatronOptimizer):
 
         # Successful update.
         return success, grad_norm, num_zeros_in_grad
+
+
+def _skip_nonfinite_grad_norm(grad_norm) -> bool:
+    """True (and a warning) when the global grad norm is NaN / inf: the step must not update anything.
+
+    Without a loss scaler (bf16) nothing else stops such a step: clipping divides by the NaN norm and
+    ``nan < 1`` is False, so the NaN gradients went into the parameters and optimizer states unscaled
+    (2026-11-30: one NaN micro-batch gradient left the word embeddings NaN and every later loss NaN).
+    The norm is reduced over all ranks, so every rank skips the same step."""
+    if grad_norm is None or math.isfinite(float(grad_norm)):
+        return False
+    log_single_rank(logger, logging.WARNING, "skipping the optimizer step: grad norm %s is not finite", grad_norm)
+    return True
 
 
 def _strip_module_prefix(name: str) -> str:
@@ -1537,6 +1552,8 @@ class FP32Optimizer(MegatronOptimizer):
             grad_norm = self.clip_grad_norm(self.config.clip_grad)
         if timers is not None:
             timers('optimizer-clip-main-grad').stop()
+        if grad_norm is not None and _skip_nonfinite_grad_norm(grad_norm):
+            return False, grad_norm, None
 
         # Count the zeros in the grads.
         if timers is not None:
@@ -2269,6 +2286,8 @@ class ChainedOptimizer(MegatronOptimizer):
             dense_grad_norm, engram_grad_norm = grad_norm, None
         # read by the training diagnostics (clip events from the norm that was actually clipped)
         self.last_clip_norms = {"dense": dense_grad_norm, "engram": engram_grad_norm}
+        if _skip_nonfinite_grad_norm(grad_norm):
+            return False, grad_norm, None
         should_skip_update = False
 
         should_clip = any(
