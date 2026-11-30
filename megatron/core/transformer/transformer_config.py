@@ -948,6 +948,12 @@ class TransformerConfig(ModelParallelConfig):
     mixers do. Gate parameters (A_log, dt_bias) and biases keep FLA's init. Off by
     default so earlier runs stay reproducible."""
 
+    linear_fla_kda_backend: str = "fla"
+    """complex_kda only: the kernels of the KDA recurrence. "fla" (default): fla's Triton chunk kernels.
+    "cudnn": cuDNN Frontend's Hopper (sm90) fused KDA forward / backward (submodules/cudnn-frontend,
+    megatron/core/ssm/cudnn_kda.py) with Complex KDA's sign as a q / k gauge; calls outside its scope (other GPUs,
+    head dim != 128, initial / final state, context parallelism) keep fla's kernels."""
+
     linear_fla_torch_compile: bool = False
     """Wrap the FLA layer's forward in torch.compile to fuse the gate/projection
     epilogues that sit around the Triton kernel.
