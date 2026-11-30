@@ -510,7 +510,11 @@ def forward_step(data_iterator, model: HybridModel, return_schedule_plan: bool =
 
     if get_args().nan_watch:
         # device-side finiteness slots per layer, read only on a NaN loss (loss_func)
-        nan_watch.install(model, depth=get_args().nan_watch_depth).arm()
+        nan_watch.install(
+            model,
+            depth=get_args().nan_watch_depth,
+            capture_dir=getattr(get_args(), "nan_watch_capture_dir", None),
+        ).arm()
 
     with stimer:
         if return_schedule_plan:

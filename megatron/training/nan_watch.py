@@ -59,9 +59,10 @@ def selected(name: str, depth: int) -> bool:
 class NanWatch:
     """Per-module device-side finiteness slots for one model (a list of model chunks)."""
 
-    def __init__(self, model, depth: int = 1, device=None):
+    def __init__(self, model, depth: int = 1, device=None, capture_dir=None, capture_max: int = 1):
         chunks = model if isinstance(model, (list, tuple)) else [model]
         self.names: list[str] = []
+        self.modules: list = []
         self.handles = []
         for chunk_id, chunk in enumerate(chunks):
             for name, module in chunk.named_modules():
@@ -69,7 +70,17 @@ class NanWatch:
                     continue
                 slot = len(self.names)
                 self.names.append(name if len(chunks) == 1 else f"chunk{chunk_id}.{name}")
+                self.modules.append(module)
                 self.handles.append(module.register_forward_hook(self._hook(slot)))
+        # capture (--nan-watch-capture-dir): after a NaN, the next armed forward (the in-place rerun
+        # of the same micro-batch) saves the origin module's and its children's inputs, outputs
+        # and (gathered) parameters on this rank, for an offline replay
+        self.capture_dir = capture_dir
+        self.capture_max = capture_max
+        self.captures = 0
+        self._capture_slot = None
+        self._capture_handles: list = []
+        self._capture_files: list[str] = []
         if device is None:
             device = torch.cuda.current_device() if torch.cuda.is_available() else "cpu"
         self.sums = torch.zeros(max(len(self.names), 1), dtype=torch.float32, device=device)
@@ -114,6 +125,75 @@ class NanWatch:
         self._seen.clear()
         self.armed = True
         self.forwards += 1
+        if self._capture_slot is not None and not self._capture_handles:
+            try:
+                self._install_capture(self._capture_slot)
+            except Exception as err:  # a diagnostic must never stop the training
+                print(f"[nan_watch] capture not installed: {err!r}", flush=True)
+                self._capture_slot = None
+
+    def _install_capture(self, slot: int) -> None:
+        root = self.modules[slot]
+        root_name = self.names[slot]
+        targets = [(root_name, root)] + [
+            (f"{root_name}.{child_name}", child) for child_name, child in root.named_children()
+        ]
+        stamp = f"r{_rank()}_f{self.forwards}"
+        os.makedirs(self.capture_dir, exist_ok=True)
+        record: dict = {"forward": self.forwards, "rank": _rank(), "origin": root_name, "modules": {}}
+
+        def pre(name):
+            def hook(module, args, kwargs):
+                if not self.armed:
+                    return
+                try:
+                    entry = record["modules"].setdefault(name, {"type": type(module).__name__})
+                    entry["args"] = _to_cpu(args)
+                    entry["kwargs"] = _to_cpu(kwargs)
+                    entry["params"] = {
+                        pname: _param_cpu(param) for pname, param in module.named_parameters()
+                    }
+                    entry["buffers"] = {
+                        bname: _to_cpu(buf) for bname, buf in module.named_buffers()
+                    }
+                except Exception as err:
+                    record["modules"].setdefault(name, {})["error"] = repr(err)
+
+            return hook
+
+        def post(name):
+            def hook(module, args, output):
+                if not self.armed:
+                    return
+                try:
+                    record["modules"].setdefault(name, {})["output"] = _to_cpu(output)
+                except Exception as err:
+                    record["modules"].setdefault(name, {})["error_out"] = repr(err)
+                if module is root:
+                    path = os.path.join(self.capture_dir, f"nan_capture_{stamp}.pt")
+                    try:
+                        torch.save(record, path)
+                        self._capture_files.append(path)
+                        print(f"[nan_watch] captured {root_name} (+{len(targets) - 1} children) "
+                              f"inputs / outputs / parameters -> {path}", flush=True)
+                    except Exception as err:
+                        print(f"[nan_watch] capture save failed: {err!r}", flush=True)
+                    self._remove_capture()
+
+            return hook
+
+        for name, module in targets:
+            self._capture_handles.append(
+                module.register_forward_pre_hook(pre(name), with_kwargs=True)
+            )
+            self._capture_handles.append(module.register_forward_hook(post(name)))
+
+    def _remove_capture(self) -> None:
+        for handle in self._capture_handles:
+            handle.remove()
+        self._capture_handles = []
+        self._capture_slot = None
+        self.captures += 1
 
     def disarm(self) -> None:
         self.armed = False
@@ -138,6 +218,8 @@ class NanWatch:
             ]
         first = bad[0]
         position = self.order.index(first)
+        if self.capture_dir and self.captures < self.capture_max and not self._capture_handles:
+            self._capture_slot = first  # the next armed forward (the in-place rerun) captures it
         lines = [
             f"[rank{rank}] NAN WATCH: {len(bad)}/{len(self.order)} watched module outputs non-finite"
         ]
@@ -192,11 +274,43 @@ def _poison(output, tensor):
     return type(output)(items)
 
 
-def install(model, depth: int = 1) -> NanWatch:
+def _to_cpu(value):
+    """Tensors (nested in tuples / lists / dicts / dataclass-like objects) detached on the CPU; other
+    values as their repr."""
+    if torch.is_tensor(value):
+        local = getattr(value, "_local_tensor", value)
+        return local.detach().to("cpu", copy=True)
+    if isinstance(value, (list, tuple)):
+        return type(value)(_to_cpu(v) for v in value) if isinstance(value, list) else tuple(
+            _to_cpu(v) for v in value
+        )
+    if isinstance(value, dict):
+        return {k: _to_cpu(v) for k, v in value.items()}
+    if value is None or isinstance(value, (int, float, bool, str)):
+        return value
+    fields = getattr(value, "__dict__", None)
+    if fields is not None:
+        return {"__class__": type(value).__name__, **{k: _to_cpu(v) for k, v in fields.items()
+                                                     if not k.startswith("_") and not callable(v)}}
+    return repr(value)
+
+
+def _param_cpu(param):
+    """A parameter as its forward sees it (Megatron-FSDP has it gathered inside the forward); a
+    sharded DTensor is gathered."""
+    if hasattr(param, "full_tensor"):
+        try:
+            return param.full_tensor().detach().to("cpu", copy=True)
+        except Exception:
+            pass
+    return _to_cpu(param)
+
+
+def install(model, depth: int = 1, capture_dir=None) -> NanWatch:
     """The process-wide watch, created on first use."""
     global _WATCH
     if _WATCH is None:
-        _WATCH = NanWatch(model, depth=depth)
+        _WATCH = NanWatch(model, depth=depth, capture_dir=capture_dir)
     return _WATCH
 
 

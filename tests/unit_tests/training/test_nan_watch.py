@@ -213,6 +213,68 @@ def test_inject_several_forwards():
     watch.remove()
 
 
+def test_capture_saves_the_origin_and_its_children_in_the_next_forward():
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as tmp:
+        model = _model()
+        poison = model.module.module.decoder.layers[2].poison
+        watch = nan_watch.NanWatch(model, depth=1, capture_dir=tmp)
+        x = torch.randn(2, 16, 8, device=_DEVICE)
+        poison.start = 4
+        watch.arm()
+        model(x)
+        watch.disarm()
+        assert "decoder.layers.2.poison" in "\n".join(watch.report())
+        assert watch._capture_slot is not None, "the origin is marked for capture"
+        watch.arm()  # the in-place rerun of the same micro-batch
+        model(x)
+        watch.disarm()
+        assert watch.captures == 1 and not watch._capture_handles, "one-shot"
+        (path,) = watch._capture_files
+        record = torch.load(path, weights_only=False)
+        assert record["origin"].endswith("decoder.layers.2.poison")
+        entry = record["modules"][record["origin"]]
+        assert entry["type"] == "_Poison"
+        out = entry["output"]
+        assert torch.is_tensor(out) and not torch.isfinite(out).all()
+        assert torch.is_tensor(entry["args"][0]) and torch.isfinite(entry["args"][0]).all()
+        # a third NaN forward captures nothing more (capture_max 1)
+        watch.arm()
+        model(x)
+        watch.disarm()
+        watch.report()
+        watch.arm()
+        model(x)
+        watch.disarm()
+        assert len(watch._capture_files) == 1
+        watch.remove()
+
+
+def test_capture_of_a_layer_includes_children_params():
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as tmp:
+        model = _model()
+        layer = model.module.module.decoder.layers[1]
+        watch = nan_watch.NanWatch(model, depth=0, capture_dir=tmp)
+        layer.poison.start = 0
+        x = torch.randn(2, 16, 8, device=_DEVICE)
+        for _ in range(2):
+            watch.arm()
+            model(x)
+            watch.disarm()
+            watch.report()
+        record = torch.load(watch._capture_files[0], weights_only=False)
+        names = set(record["modules"])
+        assert record["origin"].endswith("decoder.layers.1")
+        assert {record["origin"] + ".mixer", record["origin"] + ".mlp"} <= names, names
+        params = record["modules"][record["origin"] + ".mixer"]["params"]
+        assert set(params) == {"weight", "bias"}
+        assert torch.equal(params["weight"], layer.mixer.weight.detach().cpu())
+        watch.remove()
+
+
 if __name__ == "__main__":
     tests = [(name, obj) for name, obj in sorted(globals().items())
              if name.startswith("test_") and callable(obj)]

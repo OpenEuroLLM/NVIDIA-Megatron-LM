@@ -2831,6 +2831,12 @@ def _add_diagnostics_args(parser):
                             'read when a rank\'s loss is NaN, which then names the first non-finite '
                             'module in forward order (megatron/training/nan_watch.py). Unlike '
                             '--nan-trace it sees inside recomputed layers.')
+    group.add_argument('--nan-watch-capture-dir', type=str, default=None,
+                       help='With --nan-watch: after a NaN loss, the in-place rerun of the step '
+                            '(--rerun-mode retry_transient) saves the origin module\'s and its direct '
+                            'children\'s inputs, outputs and gathered parameters on the failing rank '
+                            'to this directory (nan_capture_r<rank>_f<forward>.pt, one per job), for an '
+                            'offline replay of the exact failing computation.')
     group.add_argument('--nan-watch-depth', type=int, default=1,
                        help='Module depth below a decoder layer that --nan-watch covers (0: the layers '
                             'only; 1: also their direct children; each level adds kernels).')
