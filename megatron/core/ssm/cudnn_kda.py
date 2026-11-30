@@ -18,8 +18,10 @@ package: the real package's ``__init__`` needs the compiled cuDNN Frontend exten
 an unrelated cudnn 1.28 python package that nothing in our stack imports. Cubins are cached on disk
 (``CUDNN_FRONTEND_CAKE_CACHE_DIR``, default ~/.cache).
 
-Scope (anything else falls back to fla's chunk_kda, see :func:`chunk_kda`): an sm90 device, bf16 q / k / v of head
-dim 128, no initial / final state (training), fla's in-kernel l2norm and beta sigmoid, no context parallelism.
+Covered: varlen / equal-length batches, initial / final state (chunked prefill), decode (fused_recurrent_kda's
+contract, :func:`fused_recurrent_kda`), fla's context parallelism (FLACPContext: a sequence spanning ranks continues
+from the earlier ranks' state, the parity of the sign runs on across ranks). Outside the scope -- other GPUs than sm90,
+head dim != 128, non-bf16 q / k / v, GVA, in-kernel gates, CP with a state -- fla's own kernels run.
 """
 
 import importlib
@@ -106,25 +108,28 @@ def _zeros(device, numel: int) -> torch.Tensor:
     return buf[:numel]
 
 
-def kda_fwd(q, k, v, g, beta, cu_seqlens, scale: float) -> torch.Tensor:
-    """o [T, H, 128] bf16 from packed q / k / v [T, H, 128] bf16 (q / k already l2-normalized), g [T, H, 128]
-    fp32 log-decay, beta [T, H] fp32 (post-sigmoid), cu_seqlens [N + 1] int32."""
+def kda_fwd(q, k, v, g, beta, cu_seqlens, scale: float, initial_state=None):
+    """(o [T, H, 128] bf16, final_state [N, H, V, K] fp32) from packed q / k / v [T, H, 128] bf16 (q / k already
+    l2-normalized), g [T, H, 128] fp32 log-decay, beta [T, H] fp32 (post-sigmoid), cu_seqlens [N + 1] int32 and an
+    optional initial_state [N, H, V, K] fp32. cuDNN's states are V-first ([V, K] per head: measured against fla, which
+    returns [K, V] at state_v_first=False), the layout fla's Complex KDA layer uses at head dim 128."""
     fwd, _ = _load()
     T, H, D = q.shape
     N = cu_seqlens.numel() - 1
     o = torch.empty_like(v)
-    final_state = torch.empty(N, H, D, D, dtype=torch.float32, device=q.device)  # written, unused
-    init = _zeros(q.device, N * H * D * D)
+    final_state = torch.empty(N, H, D, D, dtype=torch.float32, device=q.device)
+    init = _zeros(q.device, N * H * D * D) if initial_state is None else initial_state.float().contiguous()
     fwd.launch(
         q.device.index, torch.cuda.current_stream(q.device).cuda_stream,
         q.data_ptr(), k.data_ptr(), v.data_ptr(), g.data_ptr(), beta.data_ptr(), cu_seqlens.data_ptr(),
         init.data_ptr(), o.data_ptr(), final_state.data_ptr(), T, N, H, q_scale=float(scale),
     )
-    return o
+    return o, final_state
 
 
-def kda_bwd(do, q, k, v, g, beta, cu_seqlens, scale: float):
-    """(dq, dk, dv) bf16 and (dg, dbeta) fp32 for :func:`kda_fwd`'s operands; recomputes from them."""
+def kda_bwd(do, q, k, v, g, beta, cu_seqlens, scale: float, initial_state=None, d_final_state=None):
+    """(dq, dk, dv) bf16, (dg, dbeta) fp32 and d_initial_state [N, H, V, K] fp32 for :func:`kda_fwd`'s operands;
+    recomputes from them."""
     _, bwd = _load()
     T, H, D = q.shape
     N = cu_seqlens.numel() - 1
@@ -132,85 +137,208 @@ def kda_bwd(do, q, k, v, g, beta, cu_seqlens, scale: float):
     dq, dk, dv = torch.empty_like(q), torch.empty_like(k), torch.empty_like(v)
     dg = torch.empty(T, H, D, dtype=torch.float32, device=q.device)
     dbeta = torch.empty(T, H, dtype=torch.float32, device=q.device)
-    zero = _zeros(q.device, N * H * D * D)  # zero initial state, zero final-state gradient
-    d_init = torch.empty(N, H, D, D, dtype=torch.float32, device=q.device)  # written, unused
+    zero = _zeros(q.device, N * H * D * D)
+    init = zero if initial_state is None else initial_state.float().contiguous()
+    dfinal = zero if d_final_state is None else d_final_state.float().contiguous()
+    d_init = torch.empty(N, H, D, D, dtype=torch.float32, device=q.device)
     bwd.launch(
         q.device.index, torch.cuda.current_stream(q.device).cuda_stream, ws.data_ptr(),
         do.data_ptr(), q.data_ptr(), k.data_ptr(), v.data_ptr(), g.data_ptr(), beta.data_ptr(),
-        cu_seqlens.data_ptr(), zero.data_ptr(), zero.data_ptr(),
+        cu_seqlens.data_ptr(), init.data_ptr(), dfinal.data_ptr(),
         dq.data_ptr(), dk.data_ptr(), dv.data_ptr(), dg.data_ptr(), dbeta.data_ptr(), d_init.data_ptr(),
         T, H, N, float(scale),
     )
-    return dq, dk, dv, dg, dbeta
+    return dq, dk, dv, dg, dbeta, d_init
+
+
+# --- context parallelism ----------------------------------------------------------------------------------------
+# fla's KDA CP (fla/ops/cp): a sequence that spans ranks continues from the state its earlier ranks leave. Each rank
+# hands on its LAST sequence's end state from a zero start, he, and the segment's linear map on the key axis, M
+# (S_end = M S_start + he); a rank's first-sequence initial state folds the earlier ranks oldest first,
+# h <- M_j h + he_j. The backward mirrors it with the first sequence's local initial-state gradient dS0 and M^T:
+# dh <- M_j^T dh + dS0_j, farthest first. M comes from the kernels themselves: the segment run with v = 0 from an
+# identity state ends in M (stored V-first as M^T). Everything below is in the V-first layout, where those folds
+# read h_T <- h_T F_j + he_T_j and dh_T <- dh_T F_j^T + dS0_T_j with F = M^T as stored.
+
+def _segment(x, a, b):
+    return x[a:b]
+
+
+def _segment_map(q, k, v, g, beta, a, b, scale, with_end=True):
+    """(he_T or None, F) for tokens [a, b): the zero-start end state and M^T, both [H, V, K] V-first, from one launch
+    of the two segment copies (v, zero start) and (v = 0, identity start)."""
+    H, D = q.shape[1], q.shape[2]
+    L = b - a
+    seg = lambda x: _segment(x, a, b)  # noqa: E731
+    vz = torch.zeros_like(seg(v))
+    if with_end:
+        cat = lambda x, y: torch.cat([x, y], 0).contiguous()  # noqa: E731
+        q2, k2, v2 = cat(seg(q), seg(q)), cat(seg(k), seg(k)), cat(seg(v), vz)
+        g2, b2 = cat(seg(g), seg(g)), cat(seg(beta), seg(beta))
+        cu2 = torch.tensor([0, L, 2 * L], dtype=torch.int32, device=q.device)
+        init = torch.zeros(2, H, D, D, dtype=torch.float32, device=q.device)
+        init[1] = torch.eye(D, device=q.device)
+        _, fs = kda_fwd(q2, k2, v2, g2, b2, cu2, scale, init)
+        return fs[0], fs[1]
+    cu1 = torch.tensor([0, L], dtype=torch.int32, device=q.device)
+    init = torch.eye(D, device=q.device).expand(1, H, D, D).contiguous()
+    _, fs = kda_fwd(seg(q).contiguous(), seg(k).contiguous(), vz, seg(g).contiguous(), seg(beta).contiguous(), cu1,
+                    scale, init)
+    return None, fs[0]
+
+
+def _all_gather(x, group):
+    out = x.new_empty(torch.distributed.get_world_size(group), *x.shape)
+    torch.distributed.all_gather_into_tensor(out, x.contiguous(), group=group)
+    return out
+
+
+def _cp_initial_state(q, k, v, g, beta, cu, scale, cp):
+    """The initial state [N, H, V, K] of this rank's sequences under fla's CP (only the first one non-zero)."""
+    H, D = q.shape[1], q.shape[2]
+    N = cu.numel() - 1
+    hm = torch.zeros(2, H, D, D, dtype=torch.float32, device=q.device)
+    if not cp.is_last_rank:
+        a, b = int(cu[-2]), int(cu[-1])
+        hm[0], hm[1] = _segment_map(q, k, v, g, beta, a, b, scale)
+    ag = _all_gather(hm, cp.group)
+    init = torch.zeros(N, H, D, D, dtype=torch.float32, device=q.device)
+    if not cp.is_first_rank:
+        rank = torch.distributed.get_rank(cp.group)
+        h = torch.zeros(H, D, D, dtype=torch.float32, device=q.device)
+        for j in range(rank - cp.pre_num_ranks, rank):
+            h = torch.bmm(h, ag[j, 1]) + ag[j, 0]
+        init[0] = h
+    return init
+
+
+def _cp_final_grad(do, q, k, v, g, beta, cu, scale, cp):
+    """The final-state gradient [N, H, V, K] of this rank's sequences from the later ranks (only the last one)."""
+    H, D = q.shape[1], q.shape[2]
+    N = cu.numel() - 1
+    dhm = torch.zeros(2, H, D, D, dtype=torch.float32, device=q.device)
+    if not cp.is_first_rank:
+        a, b = int(cu[0]), int(cu[1])
+        seg = lambda x: _segment(x, a, b).contiguous()  # noqa: E731
+        cu1 = torch.tensor([0, b - a], dtype=torch.int32, device=q.device)
+        *_, d_init = kda_bwd(seg(do), seg(q), seg(k), seg(v), seg(g), seg(beta), cu1, scale)
+        dhm[0] = d_init[0]
+        _, dhm[1] = _segment_map(q, k, v, g, beta, a, b, scale, with_end=False)
+    ag = _all_gather(dhm, cp.group)
+    dfinal = torch.zeros(N, H, D, D, dtype=torch.float32, device=q.device)
+    if not cp.is_last_rank:
+        rank = torch.distributed.get_rank(cp.group)
+        dh = torch.zeros(H, D, D, dtype=torch.float32, device=q.device)
+        for j in range(rank + cp.post_num_ranks, rank, -1):
+            dh = torch.bmm(dh, ag[j, 1].transpose(-1, -2)) + ag[j, 0]
+        dfinal[-1] = dh
+    return dfinal
 
 
 class _CudnnCKDA(torch.autograd.Function):
-    """fla's ChunkKDAFunction around cuDNN's kernels: gauged l2norm of q / k, beta sigmoid, the recurrence."""
+    """fla's ChunkKDAFunction around cuDNN's kernels: gauged l2norm of q / k, beta sigmoid, the recurrence, the
+    initial / final state (fla's convention: the initial state enters as is, the final state leaves un-gauged by the
+    last parity, ``gauge_state``) and fla's context parallelism."""
 
     @staticmethod
-    def forward(ctx, q, k, v, g, beta_raw, sign, cu_seqlens, cu_seqlens_i32, scale, beta_scale):
+    def forward(ctx, q, k, v, g, beta_raw, sign, initial_state, cu_seqlens, cu_seqlens_i32, scale, beta_scale,
+                output_final_state, state_v_first, cp):
         from fla.modules.l2norm import l2norm_fwd
-        from fla.ops.kda.gauge import kda_sign_cumprod, l2norm_gauge_pair_fwd
+        from fla.ops.kda.gauge import gauge_last, gauge_state, kda_sign_cumprod, l2norm_gauge_pair_fwd
 
         p = kda_sign_cumprod(sign, cu_seqlens) if sign is not None else None
+        if p is not None and cp is not None:
+            from fla.ops.cp.sign import cp_sign_prefix
+
+            p = cp_sign_prefix(p, cp)  # the parity runs on across ranks
         if p is not None:
             qn, q_rstd, kn, k_rstd = l2norm_gauge_pair_fwd(q, k, p)
         else:
             (qn, q_rstd), (kn, k_rstd) = l2norm_fwd(q), l2norm_fwd(k)
         beta = torch.sigmoid(beta_raw.float()) * beta_scale
-        shape = q.shape  # [1, T, H, D]
         flat = lambda x: x.reshape(-1, *x.shape[2:]).contiguous()  # noqa: E731
-        g32 = flat(g.float())
-        o = kda_fwd(flat(qn), flat(kn), flat(v), g32, flat(beta), cu_seqlens_i32, scale)
-        ctx.save_for_backward(qn, q_rstd, kn, k_rstd, v, g32, beta_raw, beta, p, cu_seqlens_i32)
+        qf, kf, vf, g32, bf = flat(qn), flat(kn), flat(v), flat(g.float()), flat(beta)
+        to_c = (lambda s: s) if state_v_first else (lambda s: s.transpose(-1, -2))  # noqa: E731
+        init_c = None
+        if cp is not None:
+            init_c = _cp_initial_state(qf, kf, vf, g32, bf, cu_seqlens, scale, cp)
+        elif initial_state is not None:
+            init_c = to_c(initial_state.float()).contiguous()
+        o, final_c = kda_fwd(qf, kf, vf, g32, bf, cu_seqlens_i32, scale, init_c)
+        final = None
+        p_last = None
+        if output_final_state:
+            final = to_c(final_c).contiguous()
+            if p is not None:
+                p_last = gauge_last(p, cu_seqlens)
+                final = gauge_state(final, p_last, state_v_first)
+        ctx.save_for_backward(qn, q_rstd, kn, k_rstd, v, g32, beta_raw, beta, p, p_last, init_c, cu_seqlens,
+                              cu_seqlens_i32)
         ctx.scale, ctx.beta_scale, ctx.g_dtype = scale, beta_scale, g.dtype
-        return o.view(*shape[:-1], v.shape[-1])
+        ctx.state_v_first, ctx.cp, ctx.has_init = state_v_first, cp, initial_state is not None
+        return o.view(*q.shape[:-1], v.shape[-1]), final
 
     @staticmethod
-    def backward(ctx, do):
+    def backward(ctx, do, dfinal):
         from fla.modules.l2norm import l2norm_bwd
         from fla.ops.common.gate import fused_beta_sigmoid_bwd
-        from fla.ops.kda.gauge import l2norm_gauge_pair_bwd
+        from fla.ops.kda.gauge import gauge_state, l2norm_gauge_pair_bwd
 
-        qn, q_rstd, kn, k_rstd, v, g32, beta_raw, beta, p, cu32 = ctx.saved_tensors
+        qn, q_rstd, kn, k_rstd, v, g32, beta_raw, beta, p, p_last, init_c, cu, cu32 = ctx.saved_tensors
         flat = lambda x: x.reshape(-1, *x.shape[2:]).contiguous()  # noqa: E731
-        dqn, dkn, dv, dg, dbeta = kda_bwd(
-            flat(do.to(torch.bfloat16)), flat(qn), flat(kn), flat(v), g32, flat(beta), cu32, ctx.scale
-        )
+        to_c = (lambda s: s) if ctx.state_v_first else (lambda s: s.transpose(-1, -2))  # noqa: E731
+        qf, kf, vf, bf = flat(qn), flat(kn), flat(v), flat(beta)
+        dof = flat(do.to(torch.bfloat16))
+        dfinal_c = None
+        if dfinal is not None:
+            if p_last is not None:
+                dfinal = gauge_state(dfinal, p_last, ctx.state_v_first)  # its own inverse: back into the gauged frame
+            dfinal_c = to_c(dfinal.float()).contiguous()
+        if ctx.cp is not None:
+            dcp = _cp_final_grad(dof, qf, kf, vf, g32, bf, cu, ctx.scale, ctx.cp)
+            dfinal_c = dcp if dfinal_c is None else dfinal_c + dcp
+        dqn, dkn, dv, dg, dbeta, d_init_c = kda_bwd(dof, qf, kf, vf, g32, bf, cu32, ctx.scale, init_c, dfinal_c)
         shape = qn.shape
         dqn, dkn, dv = dqn.view(shape), dkn.view(shape), dv.view(v.shape)
         if p is not None:
             dq, dk = l2norm_gauge_pair_bwd(qn, q_rstd, dqn, kn, k_rstd, dkn, p)
         else:
             dq, dk = l2norm_bwd(qn, q_rstd, dqn), l2norm_bwd(kn, k_rstd, dkn)
-        dbeta_raw = fused_beta_sigmoid_bwd(beta_raw, dbeta.view(beta_raw.shape).to(beta_raw.dtype), scale=ctx.beta_scale)
-        return dq, dk, dv, dg.view(shape).to(ctx.g_dtype), dbeta_raw, None, None, None, None, None
+        dbeta_raw = fused_beta_sigmoid_bwd(beta_raw, dbeta.view(beta_raw.shape).to(beta_raw.dtype),
+                                           scale=ctx.beta_scale)
+        d_init = to_c(d_init_c).contiguous() if ctx.has_init else None
+        return (dq, dk, dv, dg.view(shape).to(ctx.g_dtype), dbeta_raw, None, d_init) + (None,) * 7
 
 
 def supports(q, k, v, *, initial_state=None, output_final_state=False, use_qk_l2norm_in_kernel=False,
              use_gate_in_kernel=False, use_beta_sigmoid_in_kernel=False, cp_context=None, sign=None, **_) -> bool:
     """The cuDNN path's scope; everything else keeps fla's kernels."""
+    cp = cp_context is not None and getattr(cp_context, "group", None) is not None
     return (
         q.is_cuda
         and q.dtype == k.dtype == v.dtype == torch.bfloat16
         and q.shape[-1] == k.shape[-1] == v.shape[-1] == HEAD_DIM
         and q.shape[2] == v.shape[2]  # no GVA
-        and initial_state is None
-        and not output_final_state
         and use_qk_l2norm_in_kernel
         and not use_gate_in_kernel
         and use_beta_sigmoid_in_kernel
-        and cp_context is None
+        and not (cp and (initial_state is not None or output_final_state))  # as fla's CP
         and (sign is None or sign.shape == q.shape)
         and is_available(q.device)
     )
 
 
-def chunk_kda(q, k, v, g, beta, sign=None, scale=None, cu_seqlens=None, allow_neg_eigval=False, **kwargs):
-    """fla.ops.kda.chunk_kda's contract on cuDNN's sm90 kernels where :func:`supports`, else fla's own."""
-    if not supports(q, k, v, sign=sign, **kwargs):
+def chunk_kda(q, k, v, g, beta, sign=None, scale=None, initial_state=None, output_final_state=False,
+              cu_seqlens=None, allow_neg_eigval=False, state_v_first=False, cp_context=None, **kwargs):
+    """fla.ops.kda.chunk_kda's contract on cuDNN's sm90 kernels where :func:`supports`, else fla's own: varlen /
+    equal-length batches, initial / final state (chunked prefill), fla's context parallelism."""
+    kw = dict(initial_state=initial_state, output_final_state=output_final_state, cp_context=cp_context)
+    if not supports(q, k, v, sign=sign, **kw, **kwargs):
         return _ORIGINAL_CHUNK_KDA(q=q, k=k, v=v, g=g, beta=beta, sign=sign, scale=scale, cu_seqlens=cu_seqlens,
-                                   allow_neg_eigval=allow_neg_eigval, **kwargs)
+                                   allow_neg_eigval=allow_neg_eigval, state_v_first=state_v_first, **kw, **kwargs)
+    cp = cp_context if cp_context is not None and getattr(cp_context, "group", None) is not None else None
+    if cp is not None:
+        cu_seqlens = cp.cu_seqlens  # rank-local, as fla's CP takes it
     B, T = q.shape[:2]
     if cu_seqlens is None:  # equal-length rows: B packed sequences of T tokens
         cu_seqlens = torch.arange(0, (B + 1) * T, T, dtype=torch.long, device=q.device)
@@ -220,17 +348,37 @@ def chunk_kda(q, k, v, g, beta, sign=None, scale=None, cu_seqlens=None, allow_ne
     elif B != 1:
         raise ValueError(f"cu_seqlens with a batch of {B}: fla's varlen contract is a batch of 1")
     scale = q.shape[-1] ** -0.5 if scale is None else scale
-    o = _CudnnCKDA.apply(q, k, v, g, beta, sign, cu_seqlens, cu_seqlens.to(torch.int32), scale,
-                         2.0 if allow_neg_eigval else 1.0)
-    return o.reshape(B, T, *o.shape[2:]), None
+    o, final = _CudnnCKDA.apply(q, k, v, g, beta, sign, initial_state, cu_seqlens, cu_seqlens.to(torch.int32), scale,
+                                2.0 if allow_neg_eigval else 1.0, output_final_state, state_v_first, cp)
+    return o.reshape(B, T, *o.shape[2:]), final
+
+
+def fused_recurrent_kda(q, k, v, g, beta, sign=None, scale=None, initial_state=None, output_final_state=False,
+                        cu_seqlens=None, allow_neg_eigval=False, state_v_first=False, **kwargs):
+    """Decode (fla.ops.kda.fused_recurrent_kda's contract): the same cuDNN forward with the cached state, a handful of
+    tokens per sequence; outside the cuDNN scope, fla's own recurrent kernel."""
+    kw = dict(initial_state=initial_state, output_final_state=output_final_state)
+    if not supports(q, k, v, sign=sign, **kw, **kwargs):
+        return _ORIGINAL_FUSED_RECURRENT_KDA(q=q, k=k, v=v, g=g, beta=beta, sign=sign, scale=scale,
+                                             cu_seqlens=cu_seqlens, allow_neg_eigval=allow_neg_eigval,
+                                             state_v_first=state_v_first, **kw, **kwargs)
+    kwargs.pop("safe_gate", None)
+    return chunk_kda(q=q, k=k, v=v, g=g, beta=beta, sign=sign, scale=scale, cu_seqlens=cu_seqlens,
+                     allow_neg_eigval=allow_neg_eigval, state_v_first=state_v_first, **kw, **kwargs)
+
+
+_ORIGINAL_FUSED_RECURRENT_KDA = None
 
 
 def install() -> None:
-    """Route fla's Complex KDA layer through :func:`chunk_kda` (process-wide, idempotent)."""
-    global _ORIGINAL_CHUNK_KDA
+    """Route fla's Complex KDA layer (chunk mode and decode) through :func:`chunk_kda` / :func:`fused_recurrent_kda`
+    (process-wide, idempotent)."""
+    global _ORIGINAL_CHUNK_KDA, _ORIGINAL_FUSED_RECURRENT_KDA
     import fla.layers.complex_kda_layer as layer
 
-    if layer.chunk_kda is chunk_kda:
-        return
-    _ORIGINAL_CHUNK_KDA = layer.chunk_kda
-    layer.chunk_kda = chunk_kda
+    if layer.chunk_kda is not chunk_kda:
+        _ORIGINAL_CHUNK_KDA = layer.chunk_kda
+        layer.chunk_kda = chunk_kda
+    if layer.fused_recurrent_kda is not fused_recurrent_kda:
+        _ORIGINAL_FUSED_RECURRENT_KDA = layer.fused_recurrent_kda
+        layer.fused_recurrent_kda = fused_recurrent_kda

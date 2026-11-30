@@ -72,3 +72,111 @@ def test_falls_back_outside_scope():
                                    output_final_state=True, use_qk_l2norm_in_kernel=True, use_gate_in_kernel=False,
                                    use_beta_sigmoid_in_kernel=True, allow_neg_eigval=True)
     assert state is not None
+
+
+def _state_call(fn, xs, sign, h0, cu, state_v_first=True):
+    q, k, v, gate, beta = xs
+    return fn(q=q, k=k, v=v, g=gate, beta=beta, sign=sign, scale=None, initial_state=h0, output_final_state=True,
+              use_qk_l2norm_in_kernel=True, use_gate_in_kernel=False, use_beta_sigmoid_in_kernel=True,
+              allow_neg_eigval=True, safe_gate=False, lower_bound=-5.0, state_v_first=state_v_first, cu_seqlens=cu)
+
+
+@pytest.mark.parametrize("state_v_first", [True, False])
+@pytest.mark.parametrize("signed", [False, True])
+def test_state_matches_fla(signed, state_v_first):
+    """Initial and final state (chunked prefill): outputs, final state and every gradient incl. the initial state's."""
+    from fla.ops.kda import chunk_kda as fla_chunk_kda
+
+    cudnn_kda._ORIGINAL_CHUNK_KDA = fla_chunk_kda
+    cu = torch.tensor([0, 300, 777, 1024], dtype=torch.long, device="cuda")
+    xs, sign = _inputs(1, 1024, 4, signed, seed=3)
+    D = cudnn_kda.HEAD_DIM
+    h0 = (0.1 * torch.randn(3, 4, D, D, device="cuda")).requires_grad_()
+    res = {}
+    for name, fn in (("fla", fla_chunk_kda), ("cudnn", cudnn_kda.chunk_kda)):
+        o, ht = _state_call(fn, xs, sign, h0, cu, state_v_first)
+        w = torch.randn(o.shape, device="cuda", generator=torch.Generator(device="cuda").manual_seed(5))
+        wh = torch.randn(ht.shape, device="cuda", generator=torch.Generator(device="cuda").manual_seed(6))
+        grads = torch.autograd.grad((o.float() * w).sum() + (ht * wh).sum(), xs + [h0])
+        res[name] = [o.detach(), ht.detach()] + [gr.detach() for gr in grads]
+    names = ("o", "final", "dq", "dk", "dv", "dg", "dbeta", "dh0")
+    errs = {n: _rel(a, b) for n, a, b in zip(names, res["cudnn"], res["fla"])}
+    print(f"state signed={signed} v_first={state_v_first}: {errs}")
+    for n, e in errs.items():
+        assert e < 2e-2, (n, e)
+
+
+@pytest.mark.parametrize("T", [1, 3])
+@pytest.mark.parametrize("signed", [False, True])
+def test_decode_matches_fla(signed, T):
+    """Decode with a cached state: fused_recurrent_kda's contract, B sequences of T tokens."""
+    from fla.ops.kda import fused_recurrent_kda as fla_recurrent
+
+    cudnn_kda._ORIGINAL_FUSED_RECURRENT_KDA = fla_recurrent
+    B, H, D = 8, 4, cudnn_kda.HEAD_DIM
+    xs, sign = _inputs(B, T, H, signed, seed=7)
+    xs = [x.detach() for x in xs]
+    h0 = 0.1 * torch.randn(B, H, D, D, device="cuda")
+    with torch.no_grad():
+        o_ref, ht_ref = _state_call(fla_recurrent, xs, sign, h0, None)
+        o, ht = _state_call(cudnn_kda.fused_recurrent_kda, xs, sign, h0, None)
+    errs = {"o": _rel(o, o_ref), "final": _rel(ht, ht_ref)}
+    print(f"decode signed={signed} T={T}: {errs}")
+    for n, e in errs.items():
+        assert e < 2e-2, (n, e)
+
+
+def _cp_worker(rank, world, lengths, port, queue):
+    import os
+
+    import torch.distributed as dist
+    from fla.ops.cp import build_cp_context
+    from fla.ops.kda import chunk_kda as fla_chunk_kda
+
+    os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port))
+    torch.cuda.set_device(rank)
+    dist.init_process_group("nccl", rank=rank, world_size=world, device_id=torch.device("cuda", rank))
+    cudnn_kda._ORIGINAL_CHUNK_KDA = fla_chunk_kda
+    T = sum(lengths)
+    cu = torch.tensor([0] + list(torch.tensor(lengths).cumsum(0)), dtype=torch.long, device="cuda")
+    xs, sign = _inputs(1, T, 4, True, seed=11)  # identical on every rank
+    kw = dict(scale=None, use_qk_l2norm_in_kernel=True, use_gate_in_kernel=False, use_beta_sigmoid_in_kernel=True,
+              allow_neg_eigval=True, state_v_first=True)
+    q, k, v, gate, beta = xs
+    w = torch.randn(1, T, 4, cudnn_kda.HEAD_DIM, device="cuda", generator=torch.Generator(device="cuda").manual_seed(13))
+    # reference: the whole stream on one GPU
+    o_ref, _ = cudnn_kda.chunk_kda(q=q, k=k, v=v, g=gate, beta=beta, sign=sign, cu_seqlens=cu, **kw)
+    ref = [o_ref.detach()] + [x.detach() for x in torch.autograd.grad((o_ref.float() * w).sum(), xs)]
+    # CP: this rank's slice
+    n = T // world
+    a, b = rank * n, (rank + 1) * n
+    loc = [x[:, a:b].detach().clone().requires_grad_() for x in xs]
+    ctx = build_cp_context(cu, group=dist.group.WORLD)
+    o, _ = cudnn_kda.chunk_kda(q=loc[0], k=loc[1], v=loc[2], g=loc[3], beta=loc[4], sign=sign[:, a:b].contiguous(),
+                               cp_context=ctx, **kw)
+    got = [o.detach()] + [x.detach() for x in torch.autograd.grad((o.float() * w[:, a:b]).sum(), loc)]
+    errs = {nm: _rel(x, r[:, a:b]) for nm, x, r in zip(("o", "dq", "dk", "dv", "dg", "dbeta"), got, ref)}
+    queue.put((rank, errs))
+    dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("world,lengths", [(2, [700, 1348]), (4, [4096]), (4, [500, 2100, 1496])])
+def test_cp_matches_one_rank(world, lengths):
+    """fla's context parallelism on cuDNN: every rank's slice equals the one-GPU stream (outputs, all gradients)."""
+    import torch.multiprocessing as mp
+
+    if torch.cuda.device_count() < world:
+        pytest.skip(f"{world} GPUs required")
+    ctx = mp.get_context("spawn")
+    queue = ctx.Queue()
+    port = 29700 + world + len(lengths)
+    procs = [ctx.Process(target=_cp_worker, args=(r, world, lengths, port, queue)) for r in range(world)]
+    for p in procs:
+        p.start()
+    results = dict(queue.get(timeout=900) for _ in range(world))
+    for p in procs:
+        p.join()
+    for rank, errs in sorted(results.items()):
+        print(f"cp world={world} lengths={lengths} rank {rank}: {errs}")
+        for n, e in errs.items():
+            assert e < 2e-2, (rank, n, e)
