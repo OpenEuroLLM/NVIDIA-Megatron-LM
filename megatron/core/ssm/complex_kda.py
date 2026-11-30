@@ -292,6 +292,13 @@ class ComplexKDA(_MegatronSelfAttentionAdapter):
                 f"complex_kda: hidden_size {config.hidden_size} is not a whole "
                 f"number of heads of width {head_dim}"
             )
+        backend = getattr(config, "linear_fla_kda_backend", "fla")
+        if backend == "cudnn":
+            from megatron.core.ssm import cudnn_kda
+
+            cudnn_kda.install()
+        elif backend != "fla":
+            raise ValueError(f"linear_fla_kda_backend: 'fla' or 'cudnn', got {backend!r}")
         xsa = {"xsa": True} if getattr(config, "linear_xsa", False) else {}
         self.layer = ComplexKimiDeltaAttention(
             **xsa,
