@@ -20,6 +20,18 @@ EPS = 1e-6  # fla's l2norm eps: k / sqrt(k^T k + eps)
 _ORIGINAL = None
 
 
+@torch.compile(dynamic=False)
+def _prepare(q, k, v, beta, beta_scale: float):
+    """(q / |q|, sqrt(d) v, beta_scale sigmoid(beta) / d) with d = k^T k + eps in fp32 from the bf16 key the kernel
+    stores (the sign gauge leaves d unchanged); one fused pass forward and backward (torch.compile)."""
+    qf = q.float()
+    qn = (qf * torch.rsqrt(qf.square().sum(-1, keepdim=True) + EPS)).to(q.dtype)
+    d = k.float().square().sum(-1) + EPS
+    v_d = (v.float() * d.sqrt().unsqueeze(-1)).to(v.dtype)
+    beta_d = torch.sigmoid(beta.float()) * beta_scale / d
+    return qn, v_d, beta_d
+
+
 def exact_norm_chunk_kda(q, k, v, g, beta, use_qk_l2norm_in_kernel=False, use_beta_sigmoid_in_kernel=False,
                          use_gate_in_kernel=False, allow_neg_eigval=False, **kwargs):
     """fla.ops.kda.chunk_kda's contract; the l2norm / sigmoid-in-kernel calls of Complex KDA take the exact-norm
@@ -28,12 +40,7 @@ def exact_norm_chunk_kda(q, k, v, g, beta, use_qk_l2norm_in_kernel=False, use_be
         return _ORIGINAL(q=q, k=k, v=v, g=g, beta=beta, use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
                          use_beta_sigmoid_in_kernel=use_beta_sigmoid_in_kernel, use_gate_in_kernel=use_gate_in_kernel,
                          allow_neg_eigval=allow_neg_eigval, **kwargs)
-    from fla.modules.l2norm import l2norm
-
-    qn = l2norm(q, EPS)
-    d = k.float().square().sum(-1) + EPS  # from the bf16 key the kernel stores; the sign gauge leaves it unchanged
-    beta_d = torch.sigmoid(beta.float()) * ((2.0 if allow_neg_eigval else 1.0) / d)
-    v_d = (v.float() * d.sqrt().unsqueeze(-1)).to(v.dtype)
+    qn, v_d, beta_d = _prepare(q, k, v, beta, 2.0 if allow_neg_eigval else 1.0)
     return _ORIGINAL(q=qn, k=k, v=v_d, g=g, beta=beta_d, use_qk_l2norm_in_kernel=False,
                      use_beta_sigmoid_in_kernel=False, use_gate_in_kernel=False, allow_neg_eigval=False, **kwargs)
 
