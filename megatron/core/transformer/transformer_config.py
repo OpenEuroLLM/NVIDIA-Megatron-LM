@@ -957,7 +957,14 @@ class TransformerConfig(ModelParallelConfig):
     linear_fla_kda_check_dir: Optional[str] = None
     """linear_fla_kda_backend "cudnn" only, a debugging aid: check every cuDNN KDA forward / backward output for
     non-finite values (one host sync per call) and, on the first ones of a rank, save the kernel's exact operands
-    to this directory (cudnn_kda_<fwd|bwd>_r<rank>_<n>.pt) for an offline replay against fla's kernels."""
+    to this directory (cudnn_kda_<fwd|bwd>_r<rank>_<n>.pt) for an offline replay against fla's kernels.
+    Either backend: megatron/core/ssm/kda_check.py captures the Complex KDA calls whose output or gradients are
+    non-finite or spike (linear_fla_kda_check_spike_factor) at the chunk_kda boundary."""
+
+    linear_fla_kda_check_spike_factor: float = 0.0
+    """With linear_fla_kda_check_dir: a Complex KDA call also triggers a capture when the absolute maximum of its
+    output or of a gradient exceeds this factor times the largest one of the process's first 400 calls (0: only
+    non-finite values trigger)."""
 
     linear_fla_torch_compile: bool = False
     """Wrap the FLA layer's forward in torch.compile to fuse the gate/projection

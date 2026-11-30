@@ -3483,6 +3483,10 @@ def _add_training_args(parser):
     group.add_argument('--check-for-large-grads', action='store_true',
                        help='Check for unexpectedly large grads',
                        dest='check_for_large_grads')
+    group.add_argument('--report-grads-above', type=float, default=None,
+                       help='When the global grad norm exceeds this value, rank 0 logs the parameters with the '
+                       'largest gradient norms (local shards summed over all ranks, one all-reduce on such '
+                       'steps only). A non-finite grad norm always names the non-finite parameters.')
     group.add_argument('--result-rejected-tracker-filename', type=str, default=None,
                        help='Optional name of file tracking `result_rejected` events.')
     group.add_argument('--tp-comm-overlap-cfg', type=str, default=None,

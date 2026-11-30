@@ -3211,12 +3211,9 @@ def _report_nonfinite_grads(model, iteration):
     bad = []
     for chunk in model:
         for name, p in chunk.named_parameters():
-            g = getattr(p, "decoupled_grad", None)
-            if g is None:
-                g = p.grad if p.grad is not None else getattr(p, "main_grad", None)
+            g = _local_grad(p)
             if g is None:
                 continue
-            g = g._local_tensor if hasattr(g, "_local_tensor") else g
             if g.numel() and not bool(torch.isfinite(g).all()):
                 bad.append((name, int((~torch.isfinite(g)).sum()), g.numel()))
     rank = torch.distributed.get_rank()
@@ -3226,6 +3223,34 @@ def _report_nonfinite_grads(model, iteration):
     elif rank == 0:
         print(f"[rank0] iteration {iteration}: non-finite grad norm; no non-finite local gradient on rank 0",
               flush=True)
+
+
+def _local_grad(p):
+    g = getattr(p, "decoupled_grad", None)
+    if g is None:
+        g = p.grad if p.grad is not None else getattr(p, "main_grad", None)
+    if g is not None and hasattr(g, "_local_tensor"):
+        g = g._local_tensor
+    return g
+
+
+def _report_large_grads(model, iteration, grad_norm, top=20):
+    """--report-grads-above: the parameters with the largest gradient norms on a spike step (squared local-shard
+    norms summed over all ranks: expert parameters of the same local name on different EP ranks add up, which
+    still names the layer)."""
+    names, sq = [], []
+    for chunk in model:
+        for name, p in chunk.named_parameters():
+            g = _local_grad(p)
+            names.append(name)
+            sq.append(g.float().pow(2).sum() if g is not None and g.numel() else torch.zeros((), device="cuda"))
+    sq = torch.stack(sq)
+    torch.distributed.all_reduce(sq)
+    if torch.distributed.get_rank() == 0:
+        norms = sq.sqrt().tolist()
+        order = sorted(range(len(names)), key=lambda i: -norms[i])[:top]
+        print(f"[rank0] iteration {iteration}: grad norm {grad_norm:.4g} > --report-grads-above; largest: "
+              + ", ".join(f"{names[i]} {norms[i]:.4g}" for i in order), flush=True)
 
 
 def train_step(forward_step_func, data_iterator, model, optimizer, opt_param_scheduler, config, forward_backward_func, iteration=None, pg_collection: Optional[ProcessGroupCollection | MultiModuleProcessGroupCollection] = None, p2p_communicator: Optional[P2PCommunicator] = None):
@@ -3477,6 +3502,9 @@ def train_step(forward_step_func, data_iterator, model, optimizer, opt_param_sch
         update_successful, grad_norm, num_zeros_in_grad = optimizer.step()
     if grad_norm is not None and not math.isfinite(float(grad_norm)):
         _report_nonfinite_grads(model, iteration + 1)
+    if (grad_norm is not None and args.report_grads_above is not None
+            and math.isfinite(float(grad_norm)) and float(grad_norm) > args.report_grads_above):
+        _report_large_grads(model, iteration + 1, float(grad_norm))
     if os.environ.get("MEGATRON_DEBUG_HOST_TENSORS") == "1" and iteration == args.iteration:
         _debug_host_tensors(f"after the first step ({iteration + 1})")
     if _debug_step:

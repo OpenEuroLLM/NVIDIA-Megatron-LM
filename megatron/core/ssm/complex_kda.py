@@ -299,6 +299,11 @@ class ComplexKDA(_MegatronSelfAttentionAdapter):
             cudnn_kda.install(check_dir=getattr(config, "linear_fla_kda_check_dir", None))
         elif backend != "fla":
             raise ValueError(f"linear_fla_kda_backend: 'fla' or 'cudnn', got {backend!r}")
+        if getattr(config, "linear_fla_kda_check_dir", None):
+            from megatron.core.ssm import kda_check
+
+            kda_check.install(config.linear_fla_kda_check_dir,
+                              getattr(config, "linear_fla_kda_check_spike_factor", 0.0))
         xsa = {"xsa": True} if getattr(config, "linear_xsa", False) else {}
         self.layer = ComplexKimiDeltaAttention(
             **xsa,
