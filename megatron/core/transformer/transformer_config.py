@@ -954,6 +954,13 @@ class TransformerConfig(ModelParallelConfig):
     megatron/core/ssm/cudnn_kda.py) with Complex KDA's sign as a q / k gauge; calls outside its scope (other GPUs,
     head dim != 128, initial / final state, context parallelism) keep fla's kernels."""
 
+    linear_fla_kda_exact_key_norm: bool = False
+    """complex_kda: fold the key normalization into fp32 scalars (megatron/core/ssm/kda_exact_norm.py): the chunk
+    kernels get the raw bf16 key, beta / d and sqrt(d) v with d = k^T k in fp32, so the erase term's eigenvalue is
+    exactly 1 - beta for the key they hold. The kernels' fp32-normalized, bf16-stored unit keys have |k|^2 = 1 + ~1e-3:
+    with beta at 2 and no decay a head's state then grows ~0.25 % per token (1e34 / inf outputs, v4b layer 46). Same
+    function and states in exact arithmetic; either backend."""
+
     linear_fla_kda_check_dir: Optional[str] = None
     """linear_fla_kda_backend "cudnn" only, a debugging aid: check every cuDNN KDA forward / backward output for
     non-finite values (one host sync per call) and, on the first ones of a rank, save the kernel's exact operands

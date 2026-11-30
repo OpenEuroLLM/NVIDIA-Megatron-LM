@@ -242,7 +242,7 @@ class _CudnnCKDA(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, q, k, v, g, beta_raw, sign, initial_state, cu_seqlens, cu_seqlens_i32, scale, beta_scale,
-                output_final_state, state_v_first, cp):
+                output_final_state, state_v_first, cp, qk_l2norm=True, beta_sigmoid=True):
         from fla.modules.l2norm import l2norm_fwd
         from fla.ops.kda.gauge import gauge_last, gauge_state, kda_sign_cumprod, l2norm_gauge_pair_fwd
 
@@ -251,11 +251,14 @@ class _CudnnCKDA(torch.autograd.Function):
             from fla.ops.cp.sign import cp_sign_prefix
 
             p = cp_sign_prefix(p, cp)  # the parity runs on across ranks
-        if p is not None:
+        if not qk_l2norm:  # q / k as given (kda_exact_norm normalizes outside), the gauge only
+            q_rstd = k_rstd = None
+            qn, kn = (q * p.to(q.dtype), k * p.to(k.dtype)) if p is not None else (q, k)
+        elif p is not None:
             qn, q_rstd, kn, k_rstd = l2norm_gauge_pair_fwd(q, k, p)
         else:
             (qn, q_rstd), (kn, k_rstd) = l2norm_fwd(q), l2norm_fwd(k)
-        beta = torch.sigmoid(beta_raw.float()) * beta_scale
+        beta = torch.sigmoid(beta_raw.float()) * beta_scale if beta_sigmoid else beta_raw.float()
         flat = lambda x: x.reshape(-1, *x.shape[2:]).contiguous()  # noqa: E731
         qf, kf, vf, g32, bf = flat(qn), flat(kn), flat(v), flat(g.float()), flat(beta)
         to_c = (lambda s: s) if state_v_first else (lambda s: s.transpose(-1, -2))  # noqa: E731
@@ -280,6 +283,7 @@ class _CudnnCKDA(torch.autograd.Function):
                               cu_seqlens_i32)
         ctx.scale, ctx.beta_scale, ctx.g_dtype = scale, beta_scale, g.dtype
         ctx.state_v_first, ctx.cp, ctx.has_init = state_v_first, cp, initial_state is not None
+        ctx.qk_l2norm, ctx.beta_sigmoid = qk_l2norm, beta_sigmoid
         return o.view(*q.shape[:-1], v.shape[-1]), final
 
     @staticmethod
@@ -308,22 +312,28 @@ class _CudnnCKDA(torch.autograd.Function):
                            "scale": ctx.scale, "initial_state": init_c, "d_final_state": dfinal_c})
         shape = qn.shape
         dqn, dkn, dv = dqn.view(shape), dkn.view(shape), dv.view(v.shape)
-        if p is not None:
+        if not ctx.qk_l2norm:
+            dq, dk = (dqn * p.to(dqn.dtype), dkn * p.to(dkn.dtype)) if p is not None else (dqn, dkn)
+        elif p is not None:
             dq, dk = l2norm_gauge_pair_bwd(qn, q_rstd, dqn, kn, k_rstd, dkn, p)
         else:
             dq, dk = l2norm_bwd(qn, q_rstd, dqn), l2norm_bwd(kn, k_rstd, dkn)
-        dbeta_raw = fused_beta_sigmoid_bwd(beta_raw, dbeta.view(beta_raw.shape).to(beta_raw.dtype),
-                                           scale=ctx.beta_scale)
+        if ctx.beta_sigmoid:
+            dbeta_raw = fused_beta_sigmoid_bwd(beta_raw, dbeta.view(beta_raw.shape).to(beta_raw.dtype),
+                                               scale=ctx.beta_scale)
+        else:
+            dbeta_raw = dbeta.view(beta_raw.shape).to(beta_raw.dtype)
         if _CHECK_DIR:  # after the gauge / l2norm / sigmoid backward
             _check_finite("bwd_out", {"dq": dq.reshape(-1, *dq.shape[2:]), "dk": dk.reshape(-1, *dk.shape[2:]),
                                       "dbeta_raw": dbeta_raw.reshape(-1, *dbeta_raw.shape[2:])},
                           {"cu_seqlens": cu32})
         d_init = to_c(d_init_c).contiguous() if ctx.has_init else None
-        return (dq, dk, dv, dg.view(shape).to(ctx.g_dtype), dbeta_raw, None, d_init) + (None,) * 7
+        return (dq, dk, dv, dg.view(shape).to(ctx.g_dtype), dbeta_raw, None, d_init) + (None,) * 9
 
 
 def supports(q, k, v, *, initial_state=None, output_final_state=False, use_qk_l2norm_in_kernel=False,
-             use_gate_in_kernel=False, use_beta_sigmoid_in_kernel=False, cp_context=None, sign=None, **_) -> bool:
+             use_gate_in_kernel=False, use_beta_sigmoid_in_kernel=False, cp_context=None, sign=None,
+             allow_neg_eigval=False, **_) -> bool:
     """The cuDNN path's scope; everything else keeps fla's kernels."""
     cp = cp_context is not None and getattr(cp_context, "group", None) is not None
     return (
@@ -331,9 +341,8 @@ def supports(q, k, v, *, initial_state=None, output_final_state=False, use_qk_l2
         and q.dtype == k.dtype == v.dtype == torch.bfloat16
         and q.shape[-1] == k.shape[-1] == v.shape[-1] == HEAD_DIM
         and q.shape[2] == v.shape[2]  # no GVA
-        and use_qk_l2norm_in_kernel
         and not use_gate_in_kernel
-        and use_beta_sigmoid_in_kernel
+        and (use_beta_sigmoid_in_kernel or not allow_neg_eigval)  # fla's own rule
         and not (cp and (initial_state is not None or output_final_state))  # as fla's CP
         and (sign is None or sign.shape == q.shape)
         and is_available(q.device)
@@ -345,7 +354,7 @@ def chunk_kda(q, k, v, g, beta, sign=None, scale=None, initial_state=None, outpu
     """fla.ops.kda.chunk_kda's contract on cuDNN's sm90 kernels where :func:`supports`, else fla's own: varlen /
     equal-length batches, initial / final state (chunked prefill), fla's context parallelism."""
     kw = dict(initial_state=initial_state, output_final_state=output_final_state, cp_context=cp_context)
-    if not supports(q, k, v, sign=sign, **kw, **kwargs):
+    if not supports(q, k, v, sign=sign, allow_neg_eigval=allow_neg_eigval, **kw, **kwargs):
         return _ORIGINAL_CHUNK_KDA(q=q, k=k, v=v, g=g, beta=beta, sign=sign, scale=scale, cu_seqlens=cu_seqlens,
                                    allow_neg_eigval=allow_neg_eigval, state_v_first=state_v_first, **kw, **kwargs)
     cp = cp_context if cp_context is not None and getattr(cp_context, "group", None) is not None else None
@@ -361,7 +370,9 @@ def chunk_kda(q, k, v, g, beta, sign=None, scale=None, initial_state=None, outpu
         raise ValueError(f"cu_seqlens with a batch of {B}: fla's varlen contract is a batch of 1")
     scale = q.shape[-1] ** -0.5 if scale is None else scale
     o, final = _CudnnCKDA.apply(q, k, v, g, beta, sign, initial_state, cu_seqlens, cu_seqlens.to(torch.int32), scale,
-                                2.0 if allow_neg_eigval else 1.0, output_final_state, state_v_first, cp)
+                                2.0 if allow_neg_eigval else 1.0, output_final_state, state_v_first, cp,
+                                bool(kwargs.get("use_qk_l2norm_in_kernel", False)),
+                                bool(kwargs.get("use_beta_sigmoid_in_kernel", False)))
     return o.reshape(B, T, *o.shape[2:]), final
 
 

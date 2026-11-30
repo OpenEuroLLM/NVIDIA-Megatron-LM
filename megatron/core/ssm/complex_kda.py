@@ -299,6 +299,10 @@ class ComplexKDA(_MegatronSelfAttentionAdapter):
             cudnn_kda.install(check_dir=getattr(config, "linear_fla_kda_check_dir", None))
         elif backend != "fla":
             raise ValueError(f"linear_fla_kda_backend: 'fla' or 'cudnn', got {backend!r}")
+        if getattr(config, "linear_fla_kda_exact_key_norm", False):
+            from megatron.core.ssm import kda_exact_norm
+
+            kda_exact_norm.install()
         if getattr(config, "linear_fla_kda_check_dir", None):
             from megatron.core.ssm import kda_check
 

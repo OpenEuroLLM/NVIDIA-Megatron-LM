@@ -214,3 +214,21 @@ def test_check_finite_saves_operands(tmp_path, monkeypatch):
     rec = torch.load(tmp_path / "cudnn_kda_bwd_r0_0.pt", weights_only=False)
     assert rec["first_bad"] == {"dq": (7, 1)} and rec["doc"] == (1, 5, 12)
     torch.testing.assert_close(rec["operands"]["q"], q)
+
+
+@pytest.mark.parametrize("signed", [False, True])
+def test_exact_key_norm_matches_fla(monkeypatch, signed):
+    """--linear-fla-kda-exact-key-norm over the cuDNN path (raw key, beta / d, sqrt(d) v, kernels' l2norm / sigmoid
+    off) against fla's in-kernel-norm chunk_kda: outputs and every input gradient."""
+    from fla.ops.kda import chunk_kda as fla_chunk_kda
+
+    from megatron.core.ssm import kda_exact_norm
+
+    monkeypatch.setattr(cudnn_kda, "_ORIGINAL_CHUNK_KDA", fla_chunk_kda)
+    monkeypatch.setattr(kda_exact_norm, "_ORIGINAL", cudnn_kda.chunk_kda)
+    xs, sign = _inputs(1, 4096, 8, signed)
+    cu = torch.tensor([0, 1000, 4096], device="cuda")
+    ref = _run(fla_chunk_kda, xs, sign, cu)
+    out = _run(kda_exact_norm.exact_norm_chunk_kda, xs, sign, cu)
+    for name, a, b in zip(("o", "dq", "dk", "dv", "dg", "dbeta"), out, ref):
+        assert _rel(a, b) < (3e-2 if name == "dg" else 1.5e-2), name
