@@ -961,6 +961,12 @@ class TransformerConfig(ModelParallelConfig):
     with beta at 2 and no decay a head's state then grows ~0.25 % per token (1e34 / inf outputs, v4b layer 46). Same
     function and states in exact arithmetic; either backend."""
 
+    linear_fla_kda_akk_fp32: bool = False
+    """complex_kda, fla backend: store the chunk kernels' within-chunk inverse Akk in fp32 (fla.ops.kda.akk_precision;
+    products with Akk split into two bf16 dots). With the bf16 Akk an exactly marginal head (beta = 2, unit key, no
+    decay) explodes although its recurrence is bounded; fp32 Akk keeps it finite (+~12 % CKDA kernel time). The cuDNN
+    kernels have no fp32 Akk: with this set their calls fall back to fla."""
+
     linear_fla_kda_check_dir: Optional[str] = None
     """linear_fla_kda_backend "cudnn" only, a debugging aid: check every cuDNN KDA forward / backward output for
     non-finite values (one host sync per call) and, on the first ones of a rank, save the kernel's exact operands

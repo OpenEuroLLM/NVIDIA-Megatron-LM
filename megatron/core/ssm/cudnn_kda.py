@@ -336,8 +336,13 @@ def supports(q, k, v, *, initial_state=None, output_final_state=False, use_qk_l2
              allow_neg_eigval=False, **_) -> bool:
     """The cuDNN path's scope; everything else keeps fla's kernels."""
     cp = cp_context is not None and getattr(cp_context, "group", None) is not None
+    try:
+        from fla.ops.kda.akk_precision import akk_fp32
+    except ImportError:  # an fla without the option
+        akk_fp32 = lambda: False  # noqa: E731
     return (
-        q.is_cuda
+        not akk_fp32()  # fp32 Akk exists in fla's kernels only
+        and q.is_cuda
         and q.dtype == k.dtype == v.dtype == torch.bfloat16
         and q.shape[-1] == k.shape[-1] == v.shape[-1] == HEAD_DIM
         and q.shape[2] == v.shape[2]  # no GVA
