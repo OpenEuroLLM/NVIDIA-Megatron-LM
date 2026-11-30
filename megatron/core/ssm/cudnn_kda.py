@@ -265,6 +265,10 @@ class _CudnnCKDA(torch.autograd.Function):
         elif initial_state is not None:
             init_c = to_c(initial_state.float()).contiguous()
         o, final_c = kda_fwd(qf, kf, vf, g32, bf, cu_seqlens_i32, scale, init_c)
+        if _CHECK_DIR:
+            _check_finite("fwd", {"o": o, "final_state": final_c},
+                          {"q": qf, "k": kf, "v": vf, "g": g32, "beta": bf, "cu_seqlens": cu_seqlens_i32,
+                           "scale": scale, "initial_state": init_c})
         final = None
         p_last = None
         if output_final_state:
@@ -298,6 +302,10 @@ class _CudnnCKDA(torch.autograd.Function):
             dcp = _cp_final_grad(dof, qf, kf, vf, g32, bf, cu, ctx.scale, ctx.cp)
             dfinal_c = dcp if dfinal_c is None else dfinal_c + dcp
         dqn, dkn, dv, dg, dbeta, d_init_c = kda_bwd(dof, qf, kf, vf, g32, bf, cu32, ctx.scale, init_c, dfinal_c)
+        if _CHECK_DIR:
+            _check_finite("bwd", {"dq": dqn, "dk": dkn, "dv": dv, "dg": dg, "dbeta": dbeta},
+                          {"do": dof, "q": qf, "k": kf, "v": vf, "g": g32, "beta": bf, "cu_seqlens": cu32,
+                           "scale": ctx.scale, "initial_state": init_c, "d_final_state": dfinal_c})
         shape = qn.shape
         dqn, dkn, dv = dqn.view(shape), dkn.view(shape), dv.view(v.shape)
         if p is not None:
@@ -306,6 +314,10 @@ class _CudnnCKDA(torch.autograd.Function):
             dq, dk = l2norm_bwd(qn, q_rstd, dqn), l2norm_bwd(kn, k_rstd, dkn)
         dbeta_raw = fused_beta_sigmoid_bwd(beta_raw, dbeta.view(beta_raw.shape).to(beta_raw.dtype),
                                            scale=ctx.beta_scale)
+        if _CHECK_DIR:  # after the gauge / l2norm / sigmoid backward
+            _check_finite("bwd_out", {"dq": dq.reshape(-1, *dq.shape[2:]), "dk": dk.reshape(-1, *dk.shape[2:]),
+                                      "dbeta_raw": dbeta_raw.reshape(-1, *dbeta_raw.shape[2:])},
+                          {"cu_seqlens": cu32})
         d_init = to_c(d_init_c).contiguous() if ctx.has_init else None
         return (dq, dk, dv, dg.view(shape).to(ctx.g_dtype), dbeta_raw, None, d_init) + (None,) * 7
 
@@ -370,12 +382,53 @@ def fused_recurrent_kda(q, k, v, g, beta, sign=None, scale=None, initial_state=N
 _ORIGINAL_FUSED_RECURRENT_KDA = None
 
 
-def install(decode: bool = False) -> None:
+_CHECK_DIR = None
+_CHECK_MAX_SAVES = 2
+_check_saves = 0
+
+
+def _check_finite(kind: str, outputs: dict, operands: dict) -> None:
+    """With install(check_dir=...): non-finite values in ``outputs`` -> log them (first non-finite token per output)
+    and, for the first _CHECK_MAX_SAVES events of this rank, save ``operands`` (the kernel's exact inputs) and the
+    outputs to the check directory. One host sync per call."""
+    global _check_saves
+    bad = {name: t for name, t in outputs.items() if t is not None and not bool(torch.isfinite(t).all())}
+    if not bad:
+        return
+    rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
+    first = {}
+    for name, t in bad.items():
+        rows = (~torch.isfinite(t)).reshape(t.shape[0], -1).any(-1)
+        idx = torch.nonzero(rows).flatten()
+        first[name] = (int(idx[0]), int(rows.sum()))
+    cu = operands.get("cu_seqlens")
+    doc = None
+    if cu is not None:
+        t0 = min(v[0] for v in first.values())
+        bounds = cu.tolist()
+        doc = next((i, bounds[i], bounds[i + 1]) for i in range(len(bounds) - 1) if bounds[i] <= t0 < bounds[i + 1])
+    path = None
+    if _check_saves < _CHECK_MAX_SAVES:
+        os.makedirs(_CHECK_DIR, exist_ok=True)
+        path = os.path.join(_CHECK_DIR, f"cudnn_kda_{kind}_r{rank}_{_check_saves}.pt")
+        torch.save({"kind": kind, "rank": rank, "first_bad": first, "doc": doc,
+                    "operands": {k: (v.detach().cpu() if torch.is_tensor(v) else v) for k, v in operands.items()},
+                    "outputs": {k: (v.detach().cpu() if torch.is_tensor(v) else v) for k, v in outputs.items()}},
+                   path)
+        _check_saves += 1
+    print(f"[rank{rank}] cudnn_kda {kind}: non-finite {first} (first token, tokens); document (index, start, end) "
+          f"{doc}; saved {path}", flush=True)
+
+
+def install(decode: bool = False, check_dir=None) -> None:
     """Route fla's Complex KDA layer's chunk mode through :func:`chunk_kda` (process-wide, idempotent); decode through
     :func:`fused_recurrent_kda` only with ``decode``: on H100 fla's recurrent kernel is 2x faster per decode step at
-    batch 1-16 (176 vs 351 us, 16 heads) and on par at 256."""
-    global _ORIGINAL_CHUNK_KDA, _ORIGINAL_FUSED_RECURRENT_KDA
+    batch 1-16 (176 vs 351 us, 16 heads) and on par at 256. ``check_dir``: see :func:`_check_finite`."""
+    global _ORIGINAL_CHUNK_KDA, _ORIGINAL_FUSED_RECURRENT_KDA, _CHECK_DIR
     import fla.layers.complex_kda_layer as layer
+
+    if check_dir:
+        _CHECK_DIR = check_dir
 
     if layer.chunk_kda is not chunk_kda:
         _ORIGINAL_CHUNK_KDA = layer.chunk_kda

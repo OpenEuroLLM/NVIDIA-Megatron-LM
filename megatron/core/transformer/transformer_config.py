@@ -954,6 +954,11 @@ class TransformerConfig(ModelParallelConfig):
     megatron/core/ssm/cudnn_kda.py) with Complex KDA's sign as a q / k gauge; calls outside its scope (other GPUs,
     head dim != 128, initial / final state, context parallelism) keep fla's kernels."""
 
+    linear_fla_kda_check_dir: Optional[str] = None
+    """linear_fla_kda_backend "cudnn" only, a debugging aid: check every cuDNN KDA forward / backward output for
+    non-finite values (one host sync per call) and, on the first ones of a rank, save the kernel's exact operands
+    to this directory (cudnn_kda_<fwd|bwd>_r<rank>_<n>.pt) for an offline replay against fla's kernels."""
+
     linear_fla_torch_compile: bool = False
     """Wrap the FLA layer's forward in torch.compile to fuse the gate/projection
     epilogues that sit around the Triton kernel.

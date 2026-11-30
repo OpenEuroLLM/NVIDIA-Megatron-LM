@@ -197,3 +197,20 @@ def test_install_keeps_fla_decode():
         assert cudnn_kda._ORIGINAL_FUSED_RECURRENT_KDA is recurrent0
     finally:
         layer.chunk_kda, layer.fused_recurrent_kda = chunk0, recurrent0
+
+
+def test_check_finite_saves_operands(tmp_path, monkeypatch):
+    """--linear-fla-kda-check-dir: a non-finite kernel output is located (first token, document) and the operands
+    are saved; finite outputs save nothing."""
+    monkeypatch.setattr(cudnn_kda, "_CHECK_DIR", str(tmp_path))
+    monkeypatch.setattr(cudnn_kda, "_check_saves", 0)
+    cu = torch.tensor([0, 5, 12], dtype=torch.int32)
+    q = torch.randn(12, 2, 4)
+    cudnn_kda._check_finite("bwd", {"dq": q.clone()}, {"q": q, "cu_seqlens": cu})
+    assert not list(tmp_path.iterdir())
+    dq = q.clone()
+    dq[7, 1, 2] = float("nan")
+    cudnn_kda._check_finite("bwd", {"dq": dq, "dg": None}, {"q": q, "cu_seqlens": cu})
+    rec = torch.load(tmp_path / "cudnn_kda_bwd_r0_0.pt", weights_only=False)
+    assert rec["first_bad"] == {"dq": (7, 1)} and rec["doc"] == (1, 5, 12)
+    torch.testing.assert_close(rec["operands"]["q"], q)

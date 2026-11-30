@@ -3204,6 +3204,30 @@ def _restore_for_rerun(router_snapshot, diagnostics, iteration):
     engram_sharded.PENDING_STEP_LOOKUPS.clear()
 
 
+def _report_nonfinite_grads(model, iteration):
+    """The optimizer skipped a step for a NaN / inf grad norm: name the parameters whose (local shard of the)
+    gradient is non-finite on this rank -- the layer the bad gradient came through (nan_watch only fires on a
+    non-finite loss; a finite loss with a NaN gradient left no trace)."""
+    bad = []
+    for chunk in model:
+        for name, p in chunk.named_parameters():
+            g = getattr(p, "decoupled_grad", None)
+            if g is None:
+                g = p.grad if p.grad is not None else getattr(p, "main_grad", None)
+            if g is None:
+                continue
+            g = g._local_tensor if hasattr(g, "_local_tensor") else g
+            if g.numel() and not bool(torch.isfinite(g).all()):
+                bad.append((name, int((~torch.isfinite(g)).sum()), g.numel()))
+    rank = torch.distributed.get_rank()
+    if bad:
+        print(f"[rank{rank}] iteration {iteration}: non-finite grad norm, {len(bad)} parameter(s) with non-finite "
+              f"local gradients (name, non-finite, numel): {bad[:40]}", flush=True)
+    elif rank == 0:
+        print(f"[rank0] iteration {iteration}: non-finite grad norm; no non-finite local gradient on rank 0",
+              flush=True)
+
+
 def train_step(forward_step_func, data_iterator, model, optimizer, opt_param_scheduler, config, forward_backward_func, iteration=None, pg_collection: Optional[ProcessGroupCollection | MultiModuleProcessGroupCollection] = None, p2p_communicator: Optional[P2PCommunicator] = None):
     """Single training step.
 
@@ -3451,6 +3475,8 @@ def train_step(forward_step_func, data_iterator, model, optimizer, opt_param_sch
         update_successful, grad_norm, num_zeros_in_grad = False, None, None
     else:
         update_successful, grad_norm, num_zeros_in_grad = optimizer.step()
+    if grad_norm is not None and not math.isfinite(float(grad_norm)):
+        _report_nonfinite_grads(model, iteration + 1)
     if os.environ.get("MEGATRON_DEBUG_HOST_TENSORS") == "1" and iteration == args.iteration:
         _debug_host_tensors(f"after the first step ({iteration + 1})")
     if _debug_step:
