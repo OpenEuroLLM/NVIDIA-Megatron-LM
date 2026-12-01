@@ -133,7 +133,7 @@ def kda_fwd(q, k, v, g, beta, cu_seqlens, scale: float, initial_state=None):
         q.device.index, torch.cuda.current_stream(q.device).cuda_stream,
         q.data_ptr(), k.data_ptr(), v.data_ptr(), g.data_ptr(), beta.data_ptr(), cu_seqlens.data_ptr(),
         init.data_ptr(), o.data_ptr(), final_state.data_ptr(), T, N, H, q_scale=float(scale),
-        flags=fwd.FLAG_TINV_SPLIT if _akk_fp32() else 0,
+        **({"flags": fwd.FLAG_TINV_SPLIT} if _akk_fp32() else {}),  # only with the patch's launcher
     )
     return o, final_state
 
@@ -157,7 +157,7 @@ def kda_bwd(do, q, k, v, g, beta, cu_seqlens, scale: float, initial_state=None, 
         do.data_ptr(), q.data_ptr(), k.data_ptr(), v.data_ptr(), g.data_ptr(), beta.data_ptr(),
         cu_seqlens.data_ptr(), init.data_ptr(), dfinal.data_ptr(),
         dq.data_ptr(), dk.data_ptr(), dv.data_ptr(), dg.data_ptr(), dbeta.data_ptr(), d_init.data_ptr(),
-        T, H, N, float(scale), a_split=_akk_fp32(),
+        T, H, N, float(scale), **({"a_split": True} if _akk_fp32() else {}),
     )
     return dq, dk, dv, dg, dbeta, d_init
 
