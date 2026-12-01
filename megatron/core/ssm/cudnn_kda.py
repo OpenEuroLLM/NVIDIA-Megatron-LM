@@ -108,6 +108,16 @@ def _zeros(device, numel: int) -> torch.Tensor:
     return buf[:numel]
 
 
+def _akk_fp32() -> bool:
+    """--linear-fla-kda-akk-fp32 (fla.ops.kda.akk_precision): the cuDNN kernels then keep their within-chunk inverse
+    as a bf16 head + tail (forward FLAG_TINV_SPLIT, backward k_prep KDA_BWD_A_SPLIT, cudnn-frontend oellm patch)."""
+    try:
+        from fla.ops.kda.akk_precision import akk_fp32
+    except ImportError:  # an fla without the option
+        return False
+    return akk_fp32()
+
+
 def kda_fwd(q, k, v, g, beta, cu_seqlens, scale: float, initial_state=None):
     """(o [T, H, 128] bf16, final_state [N, H, V, K] fp32) from packed q / k / v [T, H, 128] bf16 (q / k already
     l2-normalized), g [T, H, 128] fp32 log-decay, beta [T, H] fp32 (post-sigmoid), cu_seqlens [N + 1] int32 and an
@@ -123,6 +133,7 @@ def kda_fwd(q, k, v, g, beta, cu_seqlens, scale: float, initial_state=None):
         q.device.index, torch.cuda.current_stream(q.device).cuda_stream,
         q.data_ptr(), k.data_ptr(), v.data_ptr(), g.data_ptr(), beta.data_ptr(), cu_seqlens.data_ptr(),
         init.data_ptr(), o.data_ptr(), final_state.data_ptr(), T, N, H, q_scale=float(scale),
+        flags=fwd.FLAG_TINV_SPLIT if _akk_fp32() else 0,
     )
     return o, final_state
 
@@ -146,7 +157,7 @@ def kda_bwd(do, q, k, v, g, beta, cu_seqlens, scale: float, initial_state=None, 
         do.data_ptr(), q.data_ptr(), k.data_ptr(), v.data_ptr(), g.data_ptr(), beta.data_ptr(),
         cu_seqlens.data_ptr(), init.data_ptr(), dfinal.data_ptr(),
         dq.data_ptr(), dk.data_ptr(), dv.data_ptr(), dg.data_ptr(), dbeta.data_ptr(), d_init.data_ptr(),
-        T, H, N, float(scale),
+        T, H, N, float(scale), a_split=_akk_fp32(),
     )
     return dq, dk, dv, dg, dbeta, d_init
 
@@ -336,13 +347,8 @@ def supports(q, k, v, *, initial_state=None, output_final_state=False, use_qk_l2
              allow_neg_eigval=False, **_) -> bool:
     """The cuDNN path's scope; everything else keeps fla's kernels."""
     cp = cp_context is not None and getattr(cp_context, "group", None) is not None
-    try:
-        from fla.ops.kda.akk_precision import akk_fp32
-    except ImportError:  # an fla without the option
-        akk_fp32 = lambda: False  # noqa: E731
     return (
-        not akk_fp32()  # fp32 Akk exists in fla's kernels only
-        and q.is_cuda
+        q.is_cuda
         and q.dtype == k.dtype == v.dtype == torch.bfloat16
         and q.shape[-1] == k.shape[-1] == v.shape[-1] == HEAD_DIM
         and q.shape[2] == v.shape[2]  # no GVA

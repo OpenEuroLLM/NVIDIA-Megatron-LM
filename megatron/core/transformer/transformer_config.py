@@ -965,7 +965,7 @@ class TransformerConfig(ModelParallelConfig):
     """complex_kda, fla backend: store the chunk kernels' within-chunk inverse Akk in fp32 (fla.ops.kda.akk_precision;
     products with Akk split into two bf16 dots). With the bf16 Akk an exactly marginal head (beta = 2, unit key, no
     decay) explodes although its recurrence is bounded; fp32 Akk keeps it finite (+~12 % CKDA kernel time). The cuDNN
-    kernels have no fp32 Akk: with this set their calls fall back to fla."""
+    backend does the same with its own inverse (forward Tinv and backward k_prep A as a bf16 head + tail)."""
 
     linear_fla_kda_check_dir: Optional[str] = None
     """linear_fla_kda_backend "cudnn" only, a debugging aid: check every cuDNN KDA forward / backward output for

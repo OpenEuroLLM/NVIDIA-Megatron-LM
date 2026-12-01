@@ -234,10 +234,14 @@ def test_exact_key_norm_matches_fla(monkeypatch, signed):
         assert _rel(a, b) < (3e-2 if name == "dg" else 1.5e-2), name
 
 
-def test_exact_key_norm_marginal_chain():
+
+@pytest.mark.parametrize("akk_fp32", [False, True])
+def test_exact_key_norm_marginal_chain(akk_fp32):
     """cuDNN with --linear-fla-kda-exact-key-norm on an exactly marginal head (one key repeated, beta = 2, no decay:
-    a bounded reflection chain): finite output, and its error vs the fp64 recurrence printed (fla needs fp32 Akk)."""
+    a bounded reflection chain). With the bf16 inverse the output drifts far off (printed); with --linear-fla-kda-akk-fp32
+    (Tinv / A as a bf16 head + tail in the forward and k_prep) output and gradients stay finite and near fp64."""
     import torch.nn.functional as F
+    from fla.ops.kda.akk_precision import set_akk_dtype
 
     from megatron.core.ssm import kda_exact_norm
 
@@ -250,18 +254,46 @@ def test_exact_key_norm_marginal_chain():
     v = torch.randn(1, T, H, D, device="cuda", generator=gen).bfloat16()
     g = torch.zeros(1, T, H, D, device="cuda")
     beta = torch.full((1, T, H), 30.0, device="cuda").bfloat16()
-    with torch.no_grad():
+    leaves = [x.requires_grad_() for x in (q, k, v, g, beta)]
+    set_akk_dtype(torch.float32 if akk_fp32 else None)
+    try:
         o, _ = kda_exact_norm.exact_norm_chunk_kda(
-            q=q, k=k, v=v, g=g, beta=beta, sign=None, scale=None, initial_state=None, output_final_state=False,
-            use_qk_l2norm_in_kernel=True, use_gate_in_kernel=False, use_beta_sigmoid_in_kernel=True,
-            allow_neg_eigval=True, safe_gate=True, lower_bound=-5.0, state_v_first=True,
-            cu_seqlens=torch.tensor([0, T], device="cuda"))
-    kk, S = F.normalize(k[0, 0, 0].double(), dim=0), torch.zeros(D, D, dtype=torch.float64, device="cuda")
+            q=leaves[0], k=leaves[1], v=leaves[2], g=leaves[3], beta=leaves[4], sign=None, scale=None,
+            initial_state=None, output_final_state=False, use_qk_l2norm_in_kernel=True, use_gate_in_kernel=False,
+            use_beta_sigmoid_in_kernel=True, allow_neg_eigval=True, safe_gate=True, lower_bound=-5.0,
+            state_v_first=True, cu_seqlens=torch.tensor([0, T], device="cuda"))
+        grads = torch.autograd.grad(o.float().sum(), leaves)
+    finally:
+        set_akk_dtype(None)
+    kk, S = F.normalize(k[0, 0, 0].detach().double(), dim=0), torch.zeros(D, D, dtype=torch.float64, device="cuda")
     ref = torch.empty(T, D, dtype=torch.float64, device="cuda")
     for t in range(T):
-        S = S + 2.0 * torch.outer(kk, v[0, t, 0].double() - kk @ S)
-        ref[t] = (q[0, t, 0].double() * D ** -0.5) @ S
-    o = o[0, :, 0].double()
-    print(f"cudnn exact-norm marginal chain: finite {bool(torch.isfinite(o).all())}, rel err "
-          f"{float((o - ref).norm() / ref.norm()):.3g}")
-    assert torch.isfinite(o).all()
+        S = S + 2.0 * torch.outer(kk, v[0, t, 0].detach().double() - kk @ S)
+        ref[t] = (q[0, t, 0].detach().double() * D ** -0.5) @ S
+    o = o[0, :, 0].detach().double()
+    err = float((o - ref).norm() / ref.norm())
+    grads_finite = all(bool(torch.isfinite(gr).all()) for gr in grads)
+    print(f"cudnn exact-norm marginal chain, akk_fp32={akk_fp32}: finite {bool(torch.isfinite(o).all())}, "
+          f"grads finite {grads_finite}, rel err {err:.3g}")
+    if akk_fp32:
+        assert torch.isfinite(o).all() and grads_finite and err < 0.3
+
+
+@pytest.mark.parametrize("signed", [False, True])
+def test_akk_fp32_matches_default(monkeypatch, signed):
+    """The head + tail inverse changes nothing beyond rounding on ordinary inputs: cuDNN with and without
+    --linear-fla-kda-akk-fp32, outputs and every input gradient."""
+    from fla.ops.kda import chunk_kda as fla_chunk_kda
+    from fla.ops.kda.akk_precision import set_akk_dtype
+
+    monkeypatch.setattr(cudnn_kda, "_ORIGINAL_CHUNK_KDA", fla_chunk_kda)
+    xs, sign = _inputs(1, 4096, 8, signed)
+    cu = torch.tensor([0, 1000, 4096], device="cuda")
+    ref = _run(cudnn_kda.chunk_kda, xs, sign, cu)
+    set_akk_dtype(torch.float32)
+    try:
+        out = _run(cudnn_kda.chunk_kda, xs, sign, cu)
+    finally:
+        set_akk_dtype(None)
+    for name, a, b in zip(("o", "dq", "dk", "dv", "dg", "dbeta"), out, ref):
+        assert _rel(a, b) < 1e-2, name
