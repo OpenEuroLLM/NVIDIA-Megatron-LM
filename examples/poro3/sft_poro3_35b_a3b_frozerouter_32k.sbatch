@@ -3,7 +3,7 @@
 #
 # Loads from an existing Megatron checkpoint (base or an earlier CPT stage) and
 # continues training with the router (token->expert gate) weights frozen, via
-# pretrain_gpt_freeze_router.py. See that script for what "frozen router" means.
+# --router-lr 0 (see the --router-lr help in megatron/training/arguments.py).
 #
 # NOTE: DATA_PATH must already be packed (sequence-packed, drop-long applied).
 # Unpacked/unrolled data will not work with --packed-sft below.
@@ -89,7 +89,6 @@ LC_ITER=$(cat "$LOAD_CPT/latest_checkpointed_iteration.txt")
 [[ $LC_ITER =~ ^[0-9]+$ ]]
 test -f "$LOAD_CPT/iter_$(printf '%07d' "$LC_ITER")/.metadata"
 test -f "$MEGATRON_ROOT/pretrain_gpt.py"
-test -f "$MEGATRON_ROOT/pretrain_gpt_freeze_router.py"
 test -f "$CONTAINER"
 
 # First launch resets the optimizer and step from LOAD_CPT. A later invocation
@@ -127,7 +126,7 @@ srun --output="$LOG_DIR/rank-%j-%t.out" --error="$LOG_DIR/rank-%j-%t.err" bash -
         APPTAINER_ARGS+=(--bind "$ROCM_FIX:/opt/venv/lib/python3.10/site-packages/torch/lib/libamdhip64.so.7")
     fi
     exec apptainer exec "${APPTAINER_ARGS[@]}" \
-        "$CONTAINER" python "$MEGATRON_ROOT/pretrain_gpt_freeze_router.py" \
+        "$CONTAINER" python "$MEGATRON_ROOT/pretrain_gpt.py" --router-lr 0 \
         --data-path "$DATA_PATH" --packed-sft \
         --data-cache-path "$CACHE_DIR" \
         --dataloader-type cyclic --split 1000,0,0 --eval-iters 0 --eval-interval 5000 \
