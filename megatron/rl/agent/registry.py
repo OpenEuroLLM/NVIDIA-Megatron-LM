@@ -17,6 +17,10 @@ AGENT_REGISTRY: dict[str, str] = {
     "AIMEAgent": "examples.rl.environments.math.aime_agent:AIMEAgent",
     "NemoGymAgent": "nemogym2mrl.nemo_gym_agent:NemoGymAgent",
     "AceMathAgent": "environments.acemath_agent:AceMathAgent",
+    # oellm-autoexp post-training environments (repo root must be on PYTHONPATH)
+    "OellmMathAgent": "oellm_autoexp.rl.agents:OellmMathAgent",
+    "OellmVerifiableAgent": "oellm_autoexp.rl.agents:OellmVerifiableAgent",
+    "OellmToolUseAgent": "oellm_autoexp.rl.agents:OellmToolUseAgent",
 }
 
 
