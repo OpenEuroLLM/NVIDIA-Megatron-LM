@@ -553,6 +553,21 @@ _INFERENCE_INTERFACE = None
 
 def get_inference_interface(args, loop, model):
     global _INFERENCE_INTERFACE
+    if _INFERENCE_INTERFACE is None and args.rl_inference_backend == 'vllm':
+        from megatron.rl.inference.vllm_remote import VLLMRemote
+        from megatron.rl.vllm.weight_sync import parse_endpoints
+
+        _INFERENCE_INTERFACE = loop.run_until_complete(
+            VLLMRemote.launch(
+                endpoints=[u for u, _ in parse_endpoints(args.rl_vllm_endpoints)],
+                tokenizer_path=args.rl_vllm_tokenizer or args.tokenizer_model,
+                model_name=args.rl_vllm_model_name,
+                enable_thinking=args.rl_vllm_enable_thinking,
+                add_bos=not args.rl_skip_bos_token,
+                max_concurrency=args.rl_vllm_max_concurrency,
+                request_timeout=args.rl_vllm_request_timeout,
+            )
+        )
     if _INFERENCE_INTERFACE is None:
         _INFERENCE_INTERFACE = loop.run_until_complete(
             MegatronLocal.launch(
@@ -804,15 +819,30 @@ def get_logprobs(model, tokens, position_ids, no_grad=False, sequence_packing=Fa
             flash_decode = model.config.flash_decode
             model.config.flash_decode = False
             fp32_output = not (args.fp16 or args.bf16)
+            fused = getattr(args, 'rl_fused_logprobs', False)
             with torch.no_grad() if no_grad else nullcontext():
-                logits_or_hidden_states = model(
-                    tokens,
-                    position_ids,
-                    attention_mask_for_forward,
-                    packed_seq_params=packed_seq_params,
-                    runtime_gather_output=True,
-                    fp32_output=fp32_output,
-                )
+                if fused:
+                    # logprob = -CE of the next token through the Liger fused head: no
+                    # [batch, sequence, vocab] logits (a 262k vocabulary at 16k tokens is ~17 GB
+                    # in fp32). Labels follow Megatron's shift (labels[t] = tokens[t + 1]); the
+                    # last position has no next token and is dropped below.
+                    labels = torch.cat([tokens[:, 1:], tokens[:, -1:]], dim=1)
+                    logits_or_hidden_states = model(
+                        tokens,
+                        position_ids,
+                        attention_mask_for_forward,
+                        labels=labels,
+                        packed_seq_params=packed_seq_params,
+                    )
+                else:
+                    logits_or_hidden_states = model(
+                        tokens,
+                        position_ids,
+                        attention_mask_for_forward,
+                        packed_seq_params=packed_seq_params,
+                        runtime_gather_output=True,
+                        fp32_output=fp32_output,
+                    )
             model.config.flash_decode = flash_decode
 
         pg_collection = get_attr_wrapped_model(model, "pg_collection")
@@ -820,6 +850,8 @@ def get_logprobs(model, tokens, position_ids, no_grad=False, sequence_packing=Fa
 
         if not is_pp_last_stage(pp_group):
             return logits_or_hidden_states
+        elif fused:
+            return -logits_or_hidden_states[:, :-1].float()
         else:
             logits = logits_or_hidden_states
             with nvtx_range("rl/log-softmax", time=True):
@@ -2121,6 +2153,35 @@ def calculate_grpo_loss(
     return loss, kl_term, ratios, entropy_term, truncated_from_above, truncated_from_below
 
 
+_VLLM_WEIGHT_SYNC = None
+_VLLM_SYNCED_ITERATION = None
+
+
+@contextmanager
+def _vllm_inference_mode(model: list[LanguageModule]):
+    """Rollouts on remote vLLM servers: push the weights once per training iteration (all
+    ranks: the gather is a collective), then hand out the remote interface. The training
+    model never leaves train mode; nothing is offloaded (the trainer GPUs idle meanwhile)."""
+    global _VLLM_WEIGHT_SYNC, _VLLM_SYNCED_ITERATION
+    args = get_args()
+    loop = get_asyncio_loop()
+    iteration = args.curr_iteration
+    if _VLLM_WEIGHT_SYNC is None:
+        from megatron.rl.vllm.weight_sync import VLLMWeightSync
+
+        _VLLM_WEIGHT_SYNC = VLLMWeightSync(model, args)
+    if _VLLM_SYNCED_ITERATION != iteration:
+        with torch.no_grad():
+            _VLLM_WEIGHT_SYNC.pause()
+            stats = _VLLM_WEIGHT_SYNC.sync(version=iteration)
+            _VLLM_WEIGHT_SYNC.resume()
+        _VLLM_SYNCED_ITERATION = iteration
+        log_single_rank(logger, logging.INFO, f"vLLM weights pushed for iteration {iteration}: {stats}")
+    inference_interface = get_inference_interface(args, loop, model)
+    inference_interface.set_generation_epoch(iteration)
+    yield inference_interface
+
+
 @contextmanager
 def megatron_rl_inference_mode(
     model: list[LanguageModule],
@@ -2144,6 +2205,10 @@ def megatron_rl_inference_mode(
 
     """
     args = get_args()
+    if args.rl_inference_backend == 'vllm':
+        with _vllm_inference_mode(training_model if training_model is not None else model) as iface:
+            yield iface
+        return
     loop = get_asyncio_loop()
     nvtx_range = get_nvtx_range()
 
@@ -2265,6 +2330,10 @@ def rl_inference_interface_shutdown():
         loop = get_asyncio_loop()
         loop.run_until_complete(_INFERENCE_INTERFACE.kill())
         _INFERENCE_INTERFACE = None
+    global _VLLM_WEIGHT_SYNC
+    if _VLLM_WEIGHT_SYNC is not None:
+        _VLLM_WEIGHT_SYNC.shutdown()
+        _VLLM_WEIGHT_SYNC = None
     else:
         logger.warning("No inference interface to shutdown. This should not happen.")
 

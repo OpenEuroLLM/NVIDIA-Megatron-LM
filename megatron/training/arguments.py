@@ -952,6 +952,12 @@ def validate_args(args, defaults={}):
         f"eval_global_batch_size ({args.eval_global_batch_size}) must be divisible by " \
         f"eval_micro_batch_size ({args.eval_micro_batch_size}) * data_parallel_size ({args.data_parallel_size})"
 
+    if args.perform_rl_step and getattr(args, 'rl_fused_logprobs', False):
+        assert args.liger_fused_linear_cross_entropy, \
+            "--rl-fused-logprobs needs --liger-fused-linear-cross-entropy (the fused head)"
+        assert not args.output_z_loss_coeff, \
+            "--rl-fused-logprobs: set --output-z-loss-coeff 0 (the fused kernel adds the z-loss to its gradient)"
+
     if args.perform_rl_step:
         num_generated_samples_per_inference_iteration = (
             args.grpo_samples_per_iteration * args.grpo_iterations)
@@ -3459,6 +3465,57 @@ def _add_rl_args(parser):
     group.add_argument('--rl-inference-parsers', nargs='*', default=[],
                        help='List of response parsers to enable for RL inference '
                             '(e.g. --rl-inference-parsers deepseek-r1-reasoning qwen3-coder-tool).')
+    group.add_argument('--rl-fused-logprobs', action=argparse.BooleanOptionalAction, type=bool,
+                       default=False,
+                       help='Compute the trainer\'s token logprobs as minus the per-token cross entropy of '
+                            'the Liger fused head (--liger-fused-linear-cross-entropy) instead of from full '
+                            'logits. Set --output-z-loss-coeff 0: the fused kernel adds the z-loss to the '
+                            'gradient it returns, which the GRPO loss would scale by the advantage.')
+    # Remote vLLM rollouts (megatron/rl/vllm): the trainer drives external vLLM servers
+    # (OpenAI completions on token ids) and pushes its weights to them after each update.
+    group.add_argument('--rl-inference-backend', type=str, default='megatron',
+                       choices=['megatron', 'vllm'],
+                       help='megatron: the in-process dynamic inference engine; vllm: remote vLLM '
+                            'servers (--rl-vllm-endpoints), weights pushed by --rl-vllm-weight-sync.')
+    group.add_argument('--rl-vllm-endpoints', type=str, default=None,
+                       help='Comma-separated base URLs of the vLLM servers (http://host:port), or '
+                            '@<file> with one URL per line (read at first use, so a launcher can '
+                            'write it after the servers are up).')
+    group.add_argument('--rl-vllm-workers-per-server', type=int, default=4,
+                       help='Model workers (DP x TP x PP) behind each vLLM server, unless the '
+                            'endpoint entry says otherwise ("url workers").')
+    group.add_argument('--rl-vllm-tokenizer', type=str, default=None,
+                       help='HF tokenizer directory with the chat template used to render prompts '
+                            '(default: --tokenizer-model).')
+    group.add_argument('--rl-vllm-model-name', type=str, default=None,
+                       help='The served model name (default: the first entry of /v1/models).')
+    group.add_argument('--rl-vllm-enable-thinking', action=argparse.BooleanOptionalAction,
+                       type=bool, default=True,
+                       help='Pass enable_thinking to the chat template.')
+    group.add_argument('--rl-vllm-max-concurrency', type=int, default=256,
+                       help='Maximum in-flight requests per vLLM server.')
+    group.add_argument('--rl-vllm-request-timeout', type=float, default=3600.0,
+                       help='Timeout of one generation request in seconds.')
+    group.add_argument('--rl-vllm-weight-sync', type=str, default='nccl',
+                       choices=['nccl', 'disk', 'none'],
+                       help='How the trainer pushes its weights to the vLLM servers before each '
+                            'rollout collection: nccl (a broadcast from trainer rank 0 to every '
+                            'vLLM worker, vLLM backend oellm_nccl), disk (safetensors in '
+                            '--rl-vllm-sync-dir, vLLM backend oellm_disk) or none (frozen policy, '
+                            'for tests).')
+    group.add_argument('--rl-vllm-sync-dir', type=str, default=None,
+                       help='Shared directory for --rl-vllm-weight-sync disk.')
+    group.add_argument('--rl-vllm-sync-keep', type=int, default=1,
+                       help='Number of previous disk syncs to keep.')
+    group.add_argument('--rl-vllm-weight-converter', type=str,
+                       default='oellm_autoexp.hf_export.inmemory:AmbitiousConverter',
+                       help='module:Class turning the gathered training tensors (checkpoint names) into '
+                            'the served model\'s names (an HF export\'s layout).')
+    group.add_argument('--rl-vllm-expert-dtype', type=str, default='bf16', choices=['bf16', 'fp8'],
+                       help='Routed experts on the wire: bf16, or fp8 E4M3 tiles + scales (servers '
+                            'running OELLM_MOE_FP8=w8a16).')
+    group.add_argument('--rl-vllm-packed-buffer-mb', type=int, default=1024,
+                       help='Packed NCCL broadcast buffer (MiB); must match the servers (sent at init).')
     return parser
 
 def _add_training_args(parser):
