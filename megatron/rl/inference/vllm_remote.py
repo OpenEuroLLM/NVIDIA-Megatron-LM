@@ -152,6 +152,12 @@ class VLLMRemote(InferenceServer, ReturnsTokens, ReturnsRaw):
         if len(logprobs) != len(gen_ids):
             raise RuntimeError(f"vLLM returned {len(logprobs)} logprobs for {len(gen_ids)} tokens")
         text = self._tokenizer.decode(gen_ids, skip_special_tokens=False)
+        # Megatron-RL ends a finished single-turn completion in the tokenizer's eod (<eos>), while the
+        # chat model stops at <|im_end|>: append the eod (no inference logprob; Megatron reuses the
+        # trainer's own for it), as every pretraining chat document ends "<|im_end|><eos>"
+        eod = self._tokenizer.eos_token_id
+        if gen_ids and eod is not None and gen_ids[-1] in self._stop_ids and gen_ids[-1] != eod:
+            gen_ids = gen_ids + [eod]
         content = text
         for t in ("<|im_end|>", self._tokenizer.eos_token):
             if t and content.endswith(t):
