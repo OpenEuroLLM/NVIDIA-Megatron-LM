@@ -30,6 +30,9 @@ class SFTLowLevelDataset:
             A jsonl line can contain multiple conversations packed together into on list. Each
             conversation starts with the system role, and conversations can have multiple turns
             of the user and assistant roles.
+            OELLM: "messages" may instead be a list of conversations (each a list of messages);
+            each then is its own cu_seqlens segment, with or without a system turn. One file
+            uses one of the two forms (Arrow infers one schema per file).
     """
 
     def __init__(self, dataset_path: str) -> None:
@@ -74,6 +77,11 @@ class SFTDataset(MegatronDataset):
         return self.num_samples
 
     def _split_conversations(self, merged_conversations):
+        # OELLM: a line whose "messages" is a list of conversations (a list of message lists, as
+        # scripts/posttrain/sft/build_sft_jsonl.py packs them) gives its conversations as they
+        # are, so a conversation needs no system turn to start a new segment.
+        if merged_conversations and isinstance(merged_conversations[0], list):
+            return [conversation for conversation in merged_conversations if conversation]
         split_conversations = []
         current = []
         for msg in merged_conversations:
