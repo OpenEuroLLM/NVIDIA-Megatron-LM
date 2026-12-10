@@ -1376,7 +1376,7 @@ def prepare_trajectories(
 
     if tokenizer.library == "huggingface":
         tokenizer : HuggingFaceTokenizer
-        if not tokenizer.pad:
+        if tokenizer.pad is None:  # (id 0 is a valid pad: <unk> after the fallback below)
             for pad_token in DEFAULT_PAD_TOKENS:
                 if pad_token in tokenizer._tokenizer.tokenizer.get_vocab():
                     log_single_rank(
