@@ -3,6 +3,7 @@
 """Input/output checkpointing."""
 
 import contextlib
+import copy
 import dataclasses
 import hashlib
 import inspect
@@ -3208,7 +3209,13 @@ def _load_checkpoint_impl(
         }
         load_kwargs['sharded_state_dict'] = sharded_state_dict
     elif args.ckpt_format == 'fsdp_dtensor':
-        reader = _MetadataOnceReader(get_load_checkpoint_path_by_args(args))
+        # the directory actually loaded: --pretrained-checkpoint when the load dir has no checkpoint
+        # (finetune fallback above), so resolve the path from it, not from args.<load_arg>
+        path_args = args
+        if load_dir != getattr(args, load_arg):
+            path_args = copy.copy(args)
+            setattr(path_args, load_arg, load_dir)
+        reader = _MetadataOnceReader(get_load_checkpoint_path_by_args(path_args, load_arg))
         try:
             state_dict_metadata = reader.read_metadata().state_dict_metadata
         except FileNotFoundError:
