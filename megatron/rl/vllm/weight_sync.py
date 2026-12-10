@@ -180,7 +180,14 @@ class CheckpointLayoutGatherer:
     def _state_dict(self) -> dict[str, torch.Tensor]:
         from megatron.training.checkpointing import preprocess_fsdp_dtensor_state_dict
 
-        raw = {"model": self.model.state_dict_for_save_checkpoint()}
+        model_sd = self.model.state_dict_for_save_checkpoint()
+        # the fsdp_dtensor layout (preprocess_fsdp_dtensor_state_dict, handle_swiglu_in_state_dict:
+        # model.get_parameter("module." + key)) expects the checkpoint's "module." keys; a wrapper
+        # that returns the inner module's names without it (Float16Module under Megatron-FSDP in
+        # train_rl) gets the prefix here
+        if model_sd and not any(k.startswith("module.") for k in model_sd):
+            model_sd = {f"module.{k}": v for k, v in model_sd.items()}
+        raw = {"model": model_sd}
         if getattr(self.args, "ckpt_format", None) == "fsdp_dtensor" or getattr(
             self.args, "use_megatron_fsdp", False
         ):
