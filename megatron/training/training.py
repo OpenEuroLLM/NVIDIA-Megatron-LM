@@ -4531,7 +4531,12 @@ def train(
 
     # Additional variable initialization for RL training
     if args.perform_rl_step:
-        if args.skip_train:
+        if not args.grpo_kl_beta:
+            # no KL term: no reference weights (each collection would otherwise swap the whole
+            # state dict through host memory and run one more forward over every rollout)
+            print_rank_0("> RL with --grpo-kl-beta 0: no reference model.")
+            ref_state_dict = None
+        elif args.skip_train:
             # In inference-only mode, use current weights as reference.
             print_rank_0("> RL inference-only: using current weights as reference.")
             ref_state_dict = {

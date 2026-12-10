@@ -1744,33 +1744,37 @@ def prepare_data_for_update(
                     is_correction=args.rl_inference_logprobs_is_correction,
                 )
 
-            with torch.no_grad(), nvtx_range("rl/compute-ref-logprobs", time=True):
-                # We need to load the ref model state dict and compute the logprobs for the ref model
-                cur_st_dict = {
-                    k: (v.cpu() if v is not None else v) for k, v in model.state_dict().items()
-                }
-                model.load_state_dict(ref_state_dict)
-                ref_logprobs = compute_logprobs_batch(
-                    model=model,
-                    data_loader=data_loader,
-                    forward_backward_func=forward_backward_func,
-                    packing_context=packing_context,
-                    trajs_batch_size=len(compute_trajs),
-                    seq_length=args.seq_length,
-                    logprobs_batch_size=logprobs_batch_size,
-                    decoder_seq_length=args.decoder_seq_length,
-                    dtype=dtype,
-                    pp_group=pp_group,
-                    is_correction=args.rl_inference_logprobs_is_correction,
-                )
+            if ref_state_dict is None:
+                # no KL term (--grpo-kl-beta 0): no reference weights are kept, the KL is exactly 0
+                ref_logprobs = old_logprobs.clone()
+            else:
+                with torch.no_grad(), nvtx_range("rl/compute-ref-logprobs", time=True):
+                    # We need to load the ref model state dict and compute the logprobs for the ref model
+                    cur_st_dict = {
+                        k: (v.cpu() if v is not None else v) for k, v in model.state_dict().items()
+                    }
+                    model.load_state_dict(ref_state_dict)
+                    ref_logprobs = compute_logprobs_batch(
+                        model=model,
+                        data_loader=data_loader,
+                        forward_backward_func=forward_backward_func,
+                        packing_context=packing_context,
+                        trajs_batch_size=len(compute_trajs),
+                        seq_length=args.seq_length,
+                        logprobs_batch_size=logprobs_batch_size,
+                        decoder_seq_length=args.decoder_seq_length,
+                        dtype=dtype,
+                        pp_group=pp_group,
+                        is_correction=args.rl_inference_logprobs_is_correction,
+                    )
 
-                # logprobs are [b, seq, h] now.
-                model.load_state_dict(cur_st_dict)
+                    # logprobs are [b, seq, h] now.
+                    model.load_state_dict(cur_st_dict)
 
-                with nvtx_range("rl/synchronize-cuda-and-collect-garbage", time=True):
-                    torch.cuda.synchronize()
-                    gc.collect()
-                    torch.cuda.empty_cache()
+                    with nvtx_range("rl/synchronize-cuda-and-collect-garbage", time=True):
+                        torch.cuda.synchronize()
+                        gc.collect()
+                        torch.cuda.empty_cache()
 
 
         if sequence_packing:
