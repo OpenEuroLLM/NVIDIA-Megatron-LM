@@ -60,11 +60,17 @@ class LengthShapingConfig:
     length_target_coef: float = 0.0
     length_target: int | None = None
     success_threshold: float = 1.0
+    # multi-turn groups: lengths sum every turn and there is no single generation budget, so the
+    # length terms (and overlong filtering) apply to them only when this is set
+    multi_turn: bool = False
 
     @property
     def active(self) -> bool:
         return bool(self.overlong_buffer > 0 or self.overlong_filter or self.length_penalty_coef
                     or self.length_target_coef)
+
+    def without_length_terms(self) -> "LengthShapingConfig":
+        return LengthShapingConfig(success_threshold=self.success_threshold)
 
     def merged(self, overrides: Mapping[str, Any] | None) -> "LengthShapingConfig":
         """A copy with an env's ``reward_shaping`` overrides applied (unknown keys are errors)."""

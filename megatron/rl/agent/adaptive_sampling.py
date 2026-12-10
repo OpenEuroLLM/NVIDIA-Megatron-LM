@@ -27,10 +27,14 @@ With adaptive sampling every one of those output slots is filled by a small loop
    the trainable group; their rewards stay in the group's baseline (``ngu_baseline_sum`` /
    ``ngu_baseline_count`` on the emitted group, used by the ``ngu_anchor`` advantage).
 
-A slot draws at most ``max_draws_per_group`` prompts. The last draw is never carried over; if it
-is still not accepted, the slot emits that prompt's last round as is (``ngu_outcome="fallback"``,
-usually zero advantage) so the collection always returns ``num_groups`` groups. The give-up coin
-flips come from one RNG per (seed, collection, slot), independent of completion order.
+A slot draws at most ``max_draws_per_group`` prompts. If its last draw is not accepted, the slot
+emits that prompt's last round as is (``ngu_outcome="fallback"``, zero advantage under all-equal
+rewards) so the collection always returns ``num_groups`` groups; with carry-over the last draw's
+prompt is still carried. A slot therefore runs at most ``max_draws_per_group * R`` sequential
+rounds per collection with carry-over (R = ``ngu_rounds_per_collection``), and up to
+``max_draws_per_group - 1 + ngu_max_samples / K`` without it: dynamic sampling costs collection
+wall time, which is why the paper pairs NGU with asynchronous RL. The give-up coin flips come from
+one RNG per (seed, collection, slot), independent of completion order.
 """
 
 from __future__ import annotations
@@ -221,7 +225,7 @@ async def _fill_slot(agent, request, cfg: AdaptiveSamplingConfig, collection: in
                 return _emit(state, collection, ACCEPT)
             if verdict == UNSOLVED and ngu_continue(rng, ngu_p, state.samples, k, cap):
                 limit = cfg.ngu_rounds_per_collection
-                if limit and rounds_here >= limit and not last_draw:
+                if limit and rounds_here >= limit:
                     state.carried_at = collection
                     pending.append(state)
                     stats["carried"] += 1
@@ -230,6 +234,12 @@ async def _fill_slot(agent, request, cfg: AdaptiveSamplingConfig, collection: in
                         dropped = pending.popleft()
                         stats["pending_dropped"] += 1
                         stats["samples_per_prompt"].append(dropped.samples)
+                    if last_draw:
+                        # bounded collection time: the slot emits this (uninformative) round now;
+                        # the prompt continues next collection (these completions stay in its
+                        # chain, so a solved group later trains them once more)
+                        stats["fallback"] += 1
+                        return _emit(state, collection, "fallback", rollouts=round_rollouts)
                     break
                 continue
             if last_draw:

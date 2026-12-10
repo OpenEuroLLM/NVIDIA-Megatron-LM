@@ -378,6 +378,20 @@ class TestAdaptiveSampling:
         assert g.ngu_num_stale == K and g.ngu_num_evicted == K
         assert not agent._ngu_pending
 
+    def test_carry_over_bounds_rounds_per_collection(self):
+        # every prompt is hard and NGU never gives up: with one round per collection and two draws
+        # a slot runs exactly two rounds, carries both prompts and emits the last round as fallback
+        agent = ScriptedAgent([hard])
+        cfg = AdaptiveSamplingConfig(ngu_p=0.999999, ngu_max_samples=1000,
+                                     ngu_rounds_per_collection=1, max_draws_per_group=2)
+        (group,) = _collect(agent, _request(1, cfg))
+        st = agent.adaptive_stats
+        assert st["rounds"] == 2 and st["carried"] == 2 and st["fallback"] == 1
+        assert group.ngu_outcome == "fallback" and len(group) == K
+        assert len(agent._ngu_pending) == 1 and st["pending_dropped"] == 1  # max_pending = 1
+        (group,) = _collect(agent, _request(1, cfg))
+        assert agent.adaptive_stats["prompts_resumed"] == 1 and agent.adaptive_stats["rounds"] == 2
+
     def test_weighted_multi_task_forwards_adaptive(self):
         wmt = WeightedMultiTask([
             AgentConfig(agent_type=ScriptedAgent, agent_args={"scripts": [easy, mixed], "env_id": "a"},
@@ -443,6 +457,22 @@ class TestRLUtilsWiring:
         m = rl_utils.group_algo_metrics(stats)
         assert m["max_group_size"] == 3 and m["truncated_fraction"] == pytest.approx(0.2)
         assert m["ngu_mean_accept_rounds"] == 2.0
+
+    def test_multi_turn_groups_skip_length_terms(self):
+        from megatron.rl import rl_utils
+
+        two_turn = _token_rollout(0.0, 8, 30, finished=True)
+        two_turn.trajectory.append(list(two_turn.trajectory[0]))
+        two_turn.generation_mask.append(list(two_turn.generation_mask[0]))
+        two_turn.logprobs.append(list(two_turn.logprobs[0]))
+        group = [two_turn, _token_rollout(1.0, 8, 50)]
+        cfg = LengthShapingConfig(overlong_buffer=16, overlong_max_tokens=40)
+        stats = rl_utils.compute_group_stats(
+            [group], _Tok(), 64, algo=rl_utils.GroupAlgoConfig(shaping=cfg, std_norm=False))
+        assert stats.overlong == [[0.0, 0.0]] and stats.response_lens == [[60, 50]]
+        stats = rl_utils.compute_group_stats([group], _Tok(), 64, algo=rl_utils.GroupAlgoConfig(
+            shaping=cfg.merged({"multi_turn": True}), std_norm=False))
+        assert stats.overlong == [[-1.0, -1.0]]
 
     def test_env_config_reward_shaping(self, tmp_path):
         from megatron.rl import rl_utils

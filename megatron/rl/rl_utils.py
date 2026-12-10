@@ -1114,8 +1114,11 @@ def compute_group_stats(
         traj_lens.append(group_traj_lengths)
         turn_lens.append(group_turn_lengths)
         env_ids.append(group[0].env_id) # All rollouts in a group share the env_id by design.
+        shaping = algo.shaping_for(group[0].env_id)
+        if not shaping.multi_turn and any(n > 1 for n in group_num_turns):
+            shaping = shaping.without_length_terms()
         shaped = shape_group(group_rewards, group_lengths, group_truncated, group_budgets,
-                             algo.shaping_for(group[0].env_id), targets=group_targets)
+                             shaping, targets=group_targets)
         rewards.append(shaped.rewards)
         raw_rewards.append(shaped.raw_rewards)
         response_lens.append(group_lengths)
