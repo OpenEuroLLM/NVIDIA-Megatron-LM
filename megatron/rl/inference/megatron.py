@@ -5,7 +5,13 @@ import logging
 
 import httpx
 import torch.distributed as dist
-from openai import AsyncOpenAI, DefaultAioHttpClient
+from typing import Any
+
+try:  # only the in-process engine (MegatronLocal) talks OpenAI; the vLLM backend does not need it
+    from openai import AsyncOpenAI, DefaultAioHttpClient
+except ImportError:  # pragma: no cover - images without openai
+    AsyncOpenAI = Any  # type: ignore[misc,assignment]
+    DefaultAioHttpClient = None
 from pydantic import PrivateAttr
 
 try:
@@ -91,6 +97,8 @@ class MegatronLocal(InferenceServer, ReturnsTokens, ReturnsRaw):
 
     @classmethod
     async def launch(cls, model: GPTModel, **kwargs):
+        if DefaultAioHttpClient is None:
+            raise ImportError("MegatronLocal needs the openai package (pip install openai)")
         # Import here to avoid circular imports
         from megatron.inference.utils import get_dynamic_inference_engine
 
