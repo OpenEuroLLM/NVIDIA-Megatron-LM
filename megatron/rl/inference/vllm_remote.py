@@ -11,7 +11,9 @@ stamps every response with the generation epoch it was produced under.
 
 from __future__ import annotations
 
+import array
 import asyncio
+import hashlib
 import logging
 from typing import Any
 
@@ -126,6 +128,14 @@ class VLLMRemote(InferenceServer, ReturnsTokens, ReturnsRaw):
     abort_after_tokens: int = 0
     abort_trailing_tokens: int = 0
     abort_markers: list[str] = ["</think>", "\\boxed"]
+    # prefix-cache affinity (prefix_caching.md): requests with the same key (a GRPO group's shared
+    # prompt, all turns of one tool episode via request.affinity_key, the segments of one
+    # completion) go to the same server and data-parallel engine (X-data-parallel-rank), so its
+    # prefix cache is hit; a slot more than affinity_slack requests above the least loaded one
+    # falls back to the least loaded slot
+    dp_ranks: int = 1
+    affinity: bool = True
+    affinity_slack: int = 16
 
     _tokenizer: Any = PrivateAttr(None)
     _client: httpx.AsyncClient | None = PrivateAttr(None)
@@ -134,6 +144,7 @@ class VLLMRemote(InferenceServer, ReturnsTokens, ReturnsRaw):
     _epoch: int = PrivateAttr(0)
     _stop_ids: list[int] = PrivateAttr(default_factory=list)
     _cut: bool = PrivateAttr(False)
+    _slot_inflight: list[int] = PrivateAttr(default_factory=list)
 
     @classmethod
     async def launch(cls, **kwargs) -> "VLLMRemote":
@@ -154,6 +165,7 @@ class VLLMRemote(InferenceServer, ReturnsTokens, ReturnsRaw):
                     stop.append(i)
         self._stop_ids = sorted(set(stop))
         self._inflight = [0] * len(self.endpoints)
+        self._slot_inflight = [0] * (len(self.endpoints) * max(1, self.dp_ranks))
 
     def _ensure_client(self) -> httpx.AsyncClient:
         # one client per event loop (the rollout loop is the asyncio loop of rank 0)
@@ -224,21 +236,38 @@ class VLLMRemote(InferenceServer, ReturnsTokens, ReturnsRaw):
             mask.append(False)
         return ids, mask
 
-    def _pick(self) -> int:
-        return min(range(len(self.endpoints)), key=lambda i: self._inflight[i])
+    def _pick(self, key: str | None = None) -> int:
+        """A (server, data-parallel rank) slot: server = slot // dp_ranks, rank = slot % dp_ranks."""
+        loads = self._slot_inflight
+        least = min(range(len(loads)), key=lambda j: loads[j])
+        if key is None or not self.affinity:
+            return least
+        digest = hashlib.blake2b(key.encode(), digest_size=8).digest()
+        pref = int.from_bytes(digest, "little") % len(loads)
+        return pref if loads[pref] <= loads[least] + self.affinity_slack else least
 
-    async def _complete(self, body: dict) -> dict:
+    @staticmethod
+    def prompt_key(prompt_ids: list[int]) -> str:
+        return hashlib.blake2b(array.array("i", prompt_ids).tobytes(), digest_size=16).hexdigest()
+
+    async def _complete(self, body: dict, key: str | None = None) -> dict:
         client = self._ensure_client()
-        i = self._pick()
+        slot = self._pick(key)
+        dp = max(1, self.dp_ranks)
+        i, rank = divmod(slot, dp)
+        headers = {"X-data-parallel-rank": str(rank)} if dp > 1 else None
         self._inflight[i] += 1
+        self._slot_inflight[slot] += 1
         try:
             async with self._sems[i]:
-                r = await client.post(f"{self.endpoints[i]}/v1/completions", json=body)
+                r = await client.post(f"{self.endpoints[i]}/v1/completions", json=body,
+                                      headers=headers)
                 if r.status_code >= 400:
                     raise RuntimeError(f"{self.endpoints[i]}: {r.status_code} {r.text[:500]}")
                 return r.json()
         finally:
             self._inflight[i] -= 1
+            self._slot_inflight[slot] -= 1
 
     def cut_now(self) -> None:
         """Deadline (async-lite collections): in-flight completions stop at their next segment
@@ -286,6 +315,7 @@ class VLLMRemote(InferenceServer, ReturnsTokens, ReturnsRaw):
         else:
             prompt_ids = self.render(request)
             gen_ids, logprobs, epochs, routed = [], [], [], []
+        key = getattr(request, "affinity_key", None) or self.prompt_key(prompt_ids)
         budget = int(getattr(request.generation_args, "max_tokens", None) or 1024)
         if self.max_total_tokens:
             budget = self.max_total_tokens - len(prompt_ids)
@@ -305,7 +335,7 @@ class VLLMRemote(InferenceServer, ReturnsTokens, ReturnsRaw):
             epoch = self._epoch
             if not epochs or epochs[-1][1] != epoch:
                 epochs.append((len(gen_ids), epoch))
-            data = await self._complete(body)
+            data = await self._complete(body, key)
             choice = data["choices"][0]
             new_ids = list(choice.get("token_ids") or [])
             lp = choice.get("logprobs") or {}

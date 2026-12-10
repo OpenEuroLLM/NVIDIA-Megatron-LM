@@ -661,7 +661,7 @@ def _remote(script, **kw):
     r._client = object()
     bodies = []
 
-    async def complete(body):
+    async def complete(body, key=None):
         bodies.append(body)
         ids = script.pop(0)[: body["max_tokens"]]
         return {"choices": [{"token_ids": ids, "logprobs": {"token_logprobs": [-0.5] * len(ids)},

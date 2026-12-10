@@ -19,6 +19,9 @@ class InferenceRequest(Request):
     resume_from: Any = None
     # a hard cap on new tokens below the trainer's budget (side generations, e.g. RLTL;DR insights)
     max_new_tokens: int | None = None
+    # prefix-cache affinity (vllm_remote): requests sharing a key go to the same engine, e.g. all
+    # turns of one tool episode; None = the prompt itself (a GRPO group's samples share it)
+    affinity_key: str | None = None
 
 
 class InferenceResponse(BaseModel):
