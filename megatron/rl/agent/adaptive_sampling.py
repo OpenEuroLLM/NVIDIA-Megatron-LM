@@ -40,6 +40,7 @@ one RNG per (seed, collection, slot), independent of completion order.
 from __future__ import annotations
 
 import asyncio
+import os
 import random
 from collections import deque
 from dataclasses import dataclass, field
@@ -400,7 +401,11 @@ async def generate_insight(iface, generation_args, task_messages, attempt_text: 
     req = InferenceRequest(prompt=[LLMChatMessage(role="user", content=prompt)],
                            generation_args=generation_args, max_new_tokens=max_tokens)
     response = await iface.agenerate(req)
-    return parse_insight(response.response.content)
+    insight = parse_insight(response.response.content)
+    if insight is None and os.environ.get("MEGATRON_RL_TLDR_TEST_INSIGHT"):
+        # GPU smoke tests only: an untrained model writes no JSON; exercise the hint / SFT paths
+        insight = f"{os.environ['MEGATRON_RL_TLDR_TEST_INSIGHT']} ({(feedback or 'failed')[:60]})"
+    return insight
 
 
 async def _fill_slot_tldr(agent, request, cfg: AdaptiveSamplingConfig, collection: int, slot: int,
