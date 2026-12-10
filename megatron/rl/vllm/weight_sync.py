@@ -181,10 +181,8 @@ class CheckpointLayoutGatherer:
         from megatron.training.checkpointing import preprocess_fsdp_dtensor_state_dict
 
         model_sd = self.model.state_dict_for_save_checkpoint()
-        # the fsdp_dtensor layout (preprocess_fsdp_dtensor_state_dict, handle_swiglu_in_state_dict:
-        # model.get_parameter("module." + key)) expects the checkpoint's "module." keys; a wrapper
-        # that returns the inner module's names without it (Float16Module under Megatron-FSDP in
-        # train_rl) gets the prefix here
+        # the fsdp_dtensor layout (preprocess_fsdp_dtensor_state_dict) expects the checkpoint's
+        # "module." keys; a wrapper returning the inner module's bare names gets the prefix here
         if model_sd and not any(k.startswith("module.") for k in model_sd):
             model_sd = {f"module.{k}": v for k, v in model_sd.items()}
         raw = {"model": model_sd}

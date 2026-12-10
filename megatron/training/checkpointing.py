@@ -2118,8 +2118,30 @@ def _verify_same_layout(cached, ref):
         print(f"save-cache verify: OK ({n_tensors} tensors, {len(a)} leaves)", flush=True)
 
 
+def _fsdp_param_root(model, model_state_dict):
+    """The wrapper level whose ``get_parameter("module." + key)`` resolves the state dict's keys.
+
+    The fsdp_dtensor helpers (handle_swiglu_in_state_dict, ...) look parameters up that way from
+    the outermost wrapper, which holds for FullyShardedDataParallel -> MegatronFSDP -> model. With
+    a Float16Module in between (train_rl's bf16 model) the keys stay "module.<model names>" while
+    the lookup needs one level more: walk down until a SwiGLU parameter key resolves."""
+    from megatron.core.transformer.fsdp_dtensor_checkpoint import _is_swiglu_key
+
+    probes = [k for k in model_state_dict if _is_swiglu_key(k)][:1]
+    m = model
+    while probes and m is not None:
+        try:
+            m.get_parameter(f"module.{probes[0]}")
+            return m
+        except AttributeError:
+            m = getattr(m, 'module', None)
+    return model
+
+
 def _preprocess_fsdp_dtensor_state_dict(args, raw_state_dict, model, for_save):
     state_dict = raw_state_dict.copy()
+    if 'model' in state_dict:
+        model = _fsdp_param_root(model, state_dict['model'])
     handle_fp8_extra_state_case(state_dict['model'])
     if args.swiglu:
         if 'optimizer' in state_dict:
