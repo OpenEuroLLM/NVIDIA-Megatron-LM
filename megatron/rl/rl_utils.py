@@ -852,7 +852,9 @@ def get_logprobs(model, tokens, position_ids, no_grad=False, sequence_packing=Fa
         if not is_pp_last_stage(pp_group):
             return logits_or_hidden_states
         elif fused:
-            return -logits_or_hidden_states[:, :-1].float()
+            # the per-token CE in the dtype the logits path returns (compute_logprobs_batch checks it)
+            out_dtype = torch.bfloat16 if args.bf16 else (torch.float16 if args.fp16 else torch.float32)
+            return (-logits_or_hidden_states[:, :-1]).to(out_dtype)
         else:
             logits = logits_or_hidden_states
             with nvtx_range("rl/log-softmax", time=True):
