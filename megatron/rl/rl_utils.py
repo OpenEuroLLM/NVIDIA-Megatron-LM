@@ -1201,7 +1201,7 @@ def compute_group_stats(
                     )
                     # A single-turn completion can only end in eod or be truncated at seq_len.
                     # Multi-turn agents can additionally end a turn on a tool-call boundary.
-                    if len(rollout.trajectory) == 1:
+                    if len(rollout.trajectory) == 1 and not getattr(rollout, 'truncated', False):
                         assert len(turn_traj) == seq_len or turn_traj[-1] == tokenizer.eod, (
                             f"Single-turn rollout under seq_length must end in eod: "
                             f"len={len(turn_traj)} last={turn_traj[-1]}\n{detokenized_traj}"

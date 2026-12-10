@@ -225,7 +225,7 @@ class RewardOnlyAgent(RolloutGenerator, GroupedRolloutGenerator, PassAtEvaluatio
         problem_id = golden['problem_id'] if 'problem_id' in golden else None
 
         if isinstance(request.inference_interface, ReturnsTokens):
-            return TokenRollout(
+            rollout = TokenRollout(
                 trajectory=[r.token_ids for r in responses],
                 reward=reward,
                 logprobs=[r.logprobs for r in responses],
@@ -240,6 +240,9 @@ class RewardOnlyAgent(RolloutGenerator, GroupedRolloutGenerator, PassAtEvaluatio
                 num_evictions=[r.num_evictions for r in responses],
                 routed_experts=routed_experts_of(responses),
             )
+            # cut before finishing (budget or a marker-gated abort): no eod at the end
+            rollout.truncated = responses[-1].finish_reason in ("length", "abort")
+            return rollout
         else:
             return Rollout(
                 trajectory=[r.raw_text for r in responses],
