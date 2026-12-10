@@ -395,8 +395,11 @@ async def generate_insight(iface, generation_args, task_messages, attempt_text: 
     """The policy's own TL;DR insight on a failed attempt (a separate generation)."""
     from ..inference import InferenceRequest, LLMChatMessage
 
-    prompt = INSIGHT_PROMPT.format(task=_messages_text(task_messages)[-8000:],
-                                   attempt=attempt_text[-12000:],
+    # fit the judge prompt under the server's context (2.5 chars / token, a conservative estimate)
+    total = getattr(iface, "max_total_tokens", None) or 16384
+    chars = int(min(20000, max(1000, 2.5 * (total - max_tokens - 700))))
+    prompt = INSIGHT_PROMPT.format(task=_messages_text(task_messages)[-chars // 3:],
+                                   attempt=attempt_text[-(2 * chars) // 3:],
                                    feedback=feedback or "the answer was judged incorrect.")
     req = InferenceRequest(prompt=[LLMChatMessage(role="user", content=prompt)],
                            generation_args=generation_args, max_new_tokens=max_tokens)
@@ -446,7 +449,10 @@ async def _fill_slot_tldr(agent, request, cfg: AdaptiveSamplingConfig, collectio
             insight = await generate_insight(request.inference_interface, request.generation_args,
                                              task_messages or episode.conversation[:-1],
                                              attempt_text, feedback, cfg.tldr_insight_tokens)
-        except Exception:  # noqa: BLE001 - an insight is optional
+        except Exception as exc:  # noqa: BLE001 - an insight is optional
+            import logging
+
+            logging.getLogger(__name__).warning("RLTL;DR insight generation failed: %s", exc)
             insight = None
         stats["tldr_insights" if insight else "tldr_insight_failures"] += 1
         if insight:
