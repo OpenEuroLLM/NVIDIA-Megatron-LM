@@ -2044,6 +2044,15 @@ def prepare_data_for_update(
                             f"dropped {num_infra} rollout(s) with infrastructure errors")
         # RLTL;DR internalization samples (sft_weight): no GRPO group, advantage 0, SFT loss
         rollouts, sft_rollouts = split_sft_rollouts(rollouts)
+        export = getattr(args, 'rl_tldr_export', None)
+        if export and sft_rollouts and torch.distributed.get_rank() == 0:
+            # SFTL;DR data: (task, insights) per group
+            with open(export, 'a') as f:
+                for r in sft_rollouts:
+                    f.write(json.dumps({'iteration': args.curr_iteration, 'env_id': r.env_id,
+                                        'problem_id': r.problem_id,
+                                        'task': getattr(r, 'tldr_task', None),
+                                        'insights': getattr(r, 'tldr_insights', [])}) + '\n')
         with nvtx_range("rl/compute-group-stats", time=True):
             group_stats = compute_group_stats(
                 rollouts, tokenizer, args.seq_length, algo=get_group_algo_config(args)

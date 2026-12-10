@@ -3474,6 +3474,9 @@ def _add_rl_args(parser):
     group.add_argument('--rl-tldr-success-cap', type=float, default=0.5)
     group.add_argument('--rl-tldr-insight-tokens', type=int, default=4096,
                        help='RLTL;DR: generation budget of one insight (thinking + JSON).')
+    group.add_argument('--rl-tldr-export', type=str, default=None,
+                       help='RLTL;DR: append each collection\'s (task, insights) pairs to this JSONL '
+                            '(SFTL;DR data).')
     group.add_argument('--rl-tldr-sft-weight', type=float, default=0.5,
                        help='RLTL;DR: lambda of the insight SFT loss.')
     group.add_argument('--rl-routing-replay', type=str, default='off', choices=['off', 'on'],

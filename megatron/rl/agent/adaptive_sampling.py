@@ -456,6 +456,11 @@ async def _fill_slot_tldr(agent, request, cfg: AdaptiveSamplingConfig, collectio
                            policy_epoch=[[(0, 0)]], kv_cache_epoch=[[(0, 0)]], num_evictions=[0])
         sft.sft_weight = cfg.tldr_sft_weight
         sft.tldr_insights = list(insights)
+        sft.tldr_task = [
+            {"role": getattr(m, "role", None) or m.get("role"),
+             "content": getattr(m, "content", None) if not isinstance(m, dict) else m.get("content")}
+            for m in task_messages
+        ]
         rollouts.append(sft)
         stats["tldr_sft_samples"] += 1
     stats["accepted"] += 1
