@@ -566,6 +566,7 @@ def get_inference_interface(args, loop, model):
                 add_bos=not args.rl_skip_bos_token,
                 max_concurrency=args.rl_vllm_max_concurrency,
                 request_timeout=args.rl_vllm_request_timeout,
+                max_total_tokens=args.seq_length,
             )
         )
     if _INFERENCE_INTERFACE is None:

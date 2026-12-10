@@ -58,6 +58,9 @@ class VLLMRemote(InferenceServer, ReturnsTokens, ReturnsRaw):
     add_bos: bool = True
     max_concurrency: int = 256
     request_timeout: float = 3600.0
+    # the trainer's sequence length: a completion may run to it (Megatron-RL accepts a single-turn
+    # rollout only if it ends in eod or fills exactly seq_length tokens)
+    max_total_tokens: int | None = None
 
     _tokenizer: Any = PrivateAttr(None)
     _client: httpx.AsyncClient | None = PrivateAttr(None)
@@ -134,6 +137,11 @@ class VLLMRemote(InferenceServer, ReturnsTokens, ReturnsRaw):
         model = await self._resolve_model()
         prompt_ids = self.render(request)
         body = _completion_body(model, prompt_ids, request.generation_args, self._stop_ids)
+        if self.max_total_tokens:
+            budget = self.max_total_tokens - len(prompt_ids)
+            if budget < 1:
+                raise ValueError(f"prompt of {len(prompt_ids)} tokens leaves no room under {self.max_total_tokens}")
+            body["max_tokens"] = budget
         i = self._pick()
         self._inflight[i] += 1
         epoch = self._epoch
