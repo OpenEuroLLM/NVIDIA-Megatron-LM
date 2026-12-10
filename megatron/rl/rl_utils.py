@@ -1384,6 +1384,21 @@ def prepare_trajectories(
                     break
             else:
                 raise ValueError("No pad token found in tokenizer vocabulary")
+        # a pad id outside the embedding (the agent tokenizer's <pad> is id 262144 = the padded
+        # vocabulary size) indexes out of bounds in the forward / logprob gather: pad with <unk>
+        n_rows = getattr(get_args(), 'padded_vocab_size', None)
+        if n_rows and tokenizer.pad is not None and tokenizer.pad >= n_rows:
+            for pad_token in ['<unk>'] + DEFAULT_PAD_TOKENS:
+                pad_id = tokenizer._tokenizer.tokenizer.get_vocab().get(pad_token)
+                if pad_id is not None and pad_id < n_rows:
+                    log_single_rank(
+                        logger, logging.INFO,
+                        f"Pad id {tokenizer.pad} is outside the {n_rows}-row embedding: padding with {pad_token}",
+                    )
+                    tokenizer._tokenizer.pad_token = pad_token
+                    break
+            else:
+                raise ValueError(f"pad id {tokenizer.pad} >= padded vocab {n_rows} and no fallback pad token")
     elif tokenizer.library == "tiktoken":
         assert "<SPECIAL_233>" in tokenizer.vocab, "Pad token is NOT in the tokenizer"
         tokenizer._pad_id = tokenizer.vocab["<SPECIAL_233>"]
