@@ -27,7 +27,9 @@ from megatron.training.arguments import core_transformer_config_from_args, parse
 from megatron.training.argument_utils import gpt_config_from_args, hybrid_config_from_args, pretrain_cfg_container_from_args
 from model_provider import model_provider
 
+from megatron.core.num_microbatches_calculator import get_num_microbatches
 from megatron.core.packed_seq_params import PackedSeqParams
+from megatron.rl.advantages import loss_token_weights
 from megatron.rl.sequence_packing_utils import get_default_packed_seq_params
 
 stimer = StragglerDetector()
@@ -90,6 +92,7 @@ def loss_func(
     truncated_from_above: torch.Tensor,
     truncated_from_below: torch.Tensor,
     output_tensor: torch.Tensor,
+    token_weights: torch.Tensor | None = None,
 ):
     """Loss function.
 
@@ -101,6 +104,11 @@ def loss_func(
         truncated_from_above(torch.Tensor): A boolean mask that tells whether the ratios were truncated from above. Used for logging.
         truncated_from_below(torch.Tensor): A boolean mask that tells whether the ratios were truncated from below. Used for logging.
         output_tensor (torch.Tensor): The tensor with the losses
+        token_weights (torch.Tensor): --grpo-loss-aggregation other than legacy: per-token weights
+            (rl/advantages.py loss_token_weights) whose weighted sum over the whole optimizer step
+            is the step's loss. Returned scaled by data-parallel size x microbatches with a token
+            count of 1, so Megatron's per-microbatch mean and data-parallel average undo exactly
+            that scaling.
 
     Returns:
         the loss scalar for this micro-batch
@@ -188,6 +196,10 @@ def loss_func(
     # Note: This information needs to be determined in forward_step where we have access to the batch data
     # The loss_func doesn't have direct access to this information
 
+    if token_weights is not None:
+        weighted = torch.sum(losses_flat * token_weights.reshape(-1).to(device).float())
+        scale = mpu.get_data_parallel_world_size() * get_num_microbatches()
+        return (weighted * scale, torch.ones((), dtype=torch.int, device=device), output_dict)
     return (loss[0] * args.context_parallel_size, total_tokens.int(), output_dict)
 
 
@@ -324,6 +336,12 @@ def forward_step(data_iterator, model: GPTModel, loss_only: bool = False):
             )
             output_tensor = loss
 
+    token_weights = None
+    if getattr(args, 'grpo_loss_aggregation', 'legacy') != 'legacy' and is_pipeline_last_stage():
+        token_weights = loss_token_weights(
+            loss_mask, runtime_state.loss_normalizer, seq_starts, seq_lengths
+        )
+
     # loss_mask will not be applied to 0th token as we do not have a logprob for it.
     return output_tensor, partial(
         loss_func,
@@ -333,6 +351,7 @@ def forward_step(data_iterator, model: GPTModel, loss_only: bool = False):
         entropy_term,
         truncated_from_above,
         truncated_from_below,
+        token_weights=token_weights,
     )
 
 

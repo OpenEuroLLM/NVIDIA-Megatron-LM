@@ -11,7 +11,7 @@ import math
 import os
 from collections import Counter, defaultdict
 from contextlib import contextmanager, nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional
@@ -57,6 +57,13 @@ from megatron.core.utils import (
     log_single_rank,
     unwrap_model,
 )
+from megatron.rl.advantages import (
+    LengthShapingConfig,
+    compute_advantages,
+    make_loss_normalizer,
+    shape_group,
+)
+from megatron.rl.agent.adaptive_sampling import AdaptiveSamplingConfig, scalar_reward
 from megatron.rl.agent.api import (
     EvaluationRequest,
     EvaluationResponse,
@@ -291,6 +298,79 @@ class RolloutStats:
     kv_cache_epoch: list[list[int]]
     completed_epochs: list[list[int]]
     num_evictions: list[list[int]]
+    # length-aware shaping / adaptive sampling (rl_algorithms.md); None when not computed
+    raw_rewards: None | list[list[float]] = None
+    response_lens: None | list[list[int]] = None
+    truncated: None | list[list[bool]] = None
+    overlong: None | list[list[float]] = None
+    length_bonus: None | list[list[float]] = None
+    group_meta: None | list[dict] = None
+    is_truncated_fraction: None | float = None
+
+
+@dataclass
+class GroupAlgoConfig:
+    """How group rewards become advantages (advantages.py): mode, std normalization, shaping."""
+
+    advantage_mode: str = "group_mean"
+    std_norm: bool = True
+    shaping: LengthShapingConfig = field(default_factory=LengthShapingConfig)
+    shaping_by_env: dict = field(default_factory=dict)
+
+    def shaping_for(self, env_id: str) -> LengthShapingConfig:
+        return self.shaping_by_env.get(env_id, self.shaping)
+
+
+def get_group_algo_config(args) -> GroupAlgoConfig:
+    """GroupAlgoConfig from the --grpo-* / --rl-overlong-* / --rl-length-* flags plus the env
+    config's per-entry ``reward_shaping`` overrides (keyed by the entry's env_id)."""
+    g = lambda name, default: getattr(args, name, default)  # noqa: E731
+    shaping = LengthShapingConfig(
+        overlong_buffer=g('rl_overlong_buffer', 0) or 0,
+        overlong_penalty=g('rl_overlong_penalty', 1.0),
+        overlong_max_tokens=g('rl_overlong_max_tokens', None),
+        overlong_filter=bool(g('rl_overlong_filter', False)),
+        length_penalty_coef=g('rl_length_penalty_coef', 0.0) or 0.0,
+        length_target_coef=g('rl_length_target_coef', 0.0) or 0.0,
+        length_target=g('rl_length_target', None),
+        success_threshold=g('grpo_ngu_success_threshold', 1.0),
+    )
+    by_env = {}
+    env_config = g('langrl_env_config', None)
+    if env_config and os.path.exists(env_config):
+        with open(env_config) as f:
+            entries = yaml.safe_load(f) or []
+        for entry in entries:
+            overrides = entry.get('reward_shaping') if isinstance(entry, dict) else None
+            if not overrides:
+                continue
+            env_id = entry.get('env_id') or (entry.get('agent_args') or {}).get('env_id')
+            if not env_id:
+                raise ValueError(
+                    f"{env_config}: an entry with reward_shaping needs agent_args.env_id: {entry}")
+            by_env[env_id] = shaping.merged(overrides)
+    return GroupAlgoConfig(
+        advantage_mode=g('grpo_advantage_mode', 'group_mean'),
+        std_norm=bool(g('grpo_adv_std_norm', True)),
+        shaping=shaping,
+        shaping_by_env=by_env,
+    )
+
+
+def get_adaptive_sampling_config(args) -> AdaptiveSamplingConfig | None:
+    """Adaptive collection settings (agent/adaptive_sampling.py) or None for the plain pipeline."""
+    g = lambda name, default: getattr(args, name, default)  # noqa: E731
+    cfg = AdaptiveSamplingConfig(
+        filter_same_reward=bool(g('grpo_filter_groups_with_same_reward', False)),
+        ngu_p=g('grpo_ngu_p', 0.0) or 0.0,
+        ngu_max_samples=g('grpo_ngu_max_samples', None),
+        ngu_success_threshold=g('grpo_ngu_success_threshold', 1.0),
+        ngu_rounds_per_collection=g('grpo_ngu_rounds_per_collection', 0) or 0,
+        ngu_staleness=g('grpo_ngu_staleness', 1),
+        max_draws_per_group=g('grpo_dynamic_sampling_max_draws', 4),
+        seed=g('seed', 0) or 0,
+    )
+    return cfg if cfg.enabled else None
 
 
 # Runtime state container for RL-specific data that shouldn't be checkpointed
@@ -299,6 +379,8 @@ class RLRuntimeState:
 
     def __init__(self):
         self.packing_context = None
+        # per-collection constants of --grpo-loss-aggregation (advantages.LossNormalizer)
+        self.loss_normalizer = None
         self.last_collection_iteration = 0
         self.sequences_this_iteration_on_rank = 0
         self.latest_batch_num_sequences = 0
@@ -459,6 +541,15 @@ def update_inference_logprobs_group_stats(
         group_stats.max_inf_train_prob_abs_diff = abs_diffs.max().item()
         group_stats.mean_inf_train_prob_abs_diff = (abs_diffs.sum() / n_elems).item()
 
+        # pi_old / pi_inference is the (fixed) IS weight of the update: share clipped by
+        # --rl-importance-sampling-truncation-coef
+        try:
+            coef = get_args().rl_importance_sampling_truncation_coef
+        except Exception:  # unit tests without global args
+            coef = None
+        if coef:
+            group_stats.is_truncated_fraction = (ratios > coef).float().mean().item()
+
         inf_probs = inference_logprobs.exp()[mask]
         group_stats.min_inf_prob = inf_probs.min().item()
         group_stats.max_inf_prob = inf_probs.max().item()
@@ -588,7 +679,12 @@ def get_rollout_generator(args, inference_interface, n_prompts, samples_per_grou
     global _ROLLOUT_GENERATOR, _ROLLOUT_AGENT
     if not (streaming := args.rl_partial_rollouts) or _ROLLOUT_GENERATOR is None:
         parallel_generation_tasks = get_rl_parallel_generation_tasks(args)
-        agent = get_agent(args, parallel_generation_tasks=parallel_generation_tasks)
+        # One agent for the whole run: a fresh agent per collection would restart every task
+        # sampler from its seed (the same prompts every collection) and lose NGU's carried-over
+        # prompts (agent._ngu_pending).
+        agent = _ROLLOUT_AGENT
+        if agent is None:
+            agent = get_agent(args, parallel_generation_tasks=parallel_generation_tasks)
         request = GroupedRolloutRequest(
             num_groups=n_prompts,
             streaming=streaming,
@@ -603,6 +699,7 @@ def get_rollout_generator(args, inference_interface, n_prompts, samples_per_grou
             filter_groups_with_same_reward=args.grpo_filter_groups_with_same_reward,
             submission_granularity=args.rl_submission_granularity,
             consumption_granularity=args.rl_consumption_granularity,
+            adaptive=None if streaming else get_adaptive_sampling_config(args),
         )
         # Keep the agent handle so metric logging can read the live rollout
         # pipelines (see _collect_rollout_pipeline_metrics).
@@ -890,19 +987,49 @@ def calculate_grpo_advantages(rewards: list[list[float]], num_turns: list[list[i
     return ((rewards - reward_means) / (1e-4 + reward_stds)).tolist()
 
 
+def rollout_length_info(rollout, eod: int | None, seq_len: int) -> tuple[int, bool, int]:
+    """(generated tokens, truncated, generation budget) of a rollout.
+
+    Generated tokens are summed over turns (TokenRollout generation masks; the eod vllm_remote
+    appends counts). Truncated: the agent's ``rollout.truncated`` if set, else the final turn does
+    not end in eod. Budget: seq_len minus the first turn's prompt -- DAPO's L_max for single-turn
+    rollouts (vllm_remote generates up to exactly that).
+    """
+    if not isinstance(rollout, TokenRollout):
+        return 0, False, seq_len
+    masks = rollout.generation_mask
+    if masks is None:
+        length = sum(len(t) for t in rollout.trajectory)
+        prompt = 0
+    else:
+        length = int(sum(sum(1 for m in mask if m) for mask in masks))
+        first = masks[0]
+        prompt = next((i for i, m in enumerate(first) if m), len(first))
+    truncated = getattr(rollout, 'truncated', None)
+    if truncated is None:
+        last = rollout.trajectory[-1]
+        truncated = bool(last) and eod is not None and last[-1] != eod
+    return length, bool(truncated), max(seq_len - prompt, 1)
+
+
 def compute_group_stats(
     rollouts: GroupedRollouts, tokenizer: MegatronTokenizer, seq_len: int,
+    algo: GroupAlgoConfig | None = None,
 ) -> RolloutStats:
     """Add group-based rollout stats for logging.
 
     Args:
         rollouts: Rollouts to generate the stats for. Each inner list is a group (as in GRPO group), i.e. all rollouts are for the same prompt.
+            Groups may differ in size (adaptive sampling / NGU).
         tokenizer: Tokenizer to tokenize the rollouts in case they are raw strings.
         seq_len: Maximum sequence length.
+        algo: advantage mode, std normalization and length shaping (default: GRPO group mean
+            with std normalization, no shaping).
 
     Returns:
        RolloutStats object containing all the stats.
     """
+    algo = algo or GroupAlgoConfig()
     # TODO (rkirby) Maybe do some of this after the tensor building
     group_reward_means = []
     group_reward_stds = []
@@ -916,8 +1043,14 @@ def compute_group_stats(
     all_kv_cache_epoch = []
     all_completed_epochs = []
     all_num_evictions = []
+    raw_rewards, response_lens, all_truncated, overlong, length_bonus = [], [], [], [], []
+    zero_mask, group_meta = [], []
     for group in rollouts:
         group_rewards = []
+        group_lengths = []
+        group_truncated = []
+        group_budgets = []
+        group_targets = []
         group_traj_lengths = []
         group_turn_lengths = []
         group_num_turns = []
@@ -949,7 +1082,12 @@ def compute_group_stats(
                     f"Rollout: [{rollout.env_id}] [{rollout.reward} : {len(rollout.trajectory)} turns] {rollout.trajectory}"
                 )
             group_num_turns.append(len(rollout.trajectory))
-            group_rewards.append(rollout.reward)
+            group_rewards.append(scalar_reward(rollout.reward))
+            length, truncated, budget = rollout_length_info(rollout, tokenizer.eod, seq_len)
+            group_lengths.append(length)
+            group_truncated.append(truncated)
+            group_budgets.append(budget)
+            group_targets.append(getattr(rollout, 'length_budget', None))
             # Multi-turn TokenRollout turns re-encode the full prior conversation.
             # Report the incremental tokens each turn adds (env observation + generation);
             # these sum to the final conversation length.
@@ -976,7 +1114,20 @@ def compute_group_stats(
         traj_lens.append(group_traj_lengths)
         turn_lens.append(group_turn_lengths)
         env_ids.append(group[0].env_id) # All rollouts in a group share the env_id by design.
-        rewards.append(group_rewards)
+        shaped = shape_group(group_rewards, group_lengths, group_truncated, group_budgets,
+                             algo.shaping_for(group[0].env_id), targets=group_targets)
+        rewards.append(shaped.rewards)
+        raw_rewards.append(shaped.raw_rewards)
+        response_lens.append(group_lengths)
+        all_truncated.append(group_truncated)
+        overlong.append(shaped.overlong)
+        length_bonus.append(shaped.length_bonus)
+        zero_mask.append(shaped.zero_advantage)
+        group_meta.append({
+            k: getattr(group, k, None)
+            for k in ('ngu_baseline_sum', 'ngu_baseline_count', 'ngu_samples', 'ngu_rounds',
+                      'ngu_num_stale', 'ngu_num_evicted', 'ngu_collections', 'ngu_outcome')
+        })
         # https://arxiv.org/abs/2504.21233 reports that lens variance hurts.
         # Let's track this.
         num_turns.append(group_num_turns)
@@ -990,7 +1141,12 @@ def compute_group_stats(
         # with the inner list being the group data.
         env_ids=env_ids,
         num_turns=num_turns,
-        advantages=calculate_grpo_advantages(rewards, num_turns),
+        advantages=compute_advantages(
+            rewards, num_turns, mode=algo.advantage_mode, std_norm=algo.std_norm,
+            extras=[(m['ngu_baseline_sum'] or 0.0, m['ngu_baseline_count'] or 0)
+                    for m in group_meta],
+            zero_mask=zero_mask,
+        ),
         min_piold_to_inf_prob=None,
         max_piold_to_inf_prob=None,
         mean_piold_to_inf_prob=None,
@@ -1004,6 +1160,12 @@ def compute_group_stats(
         kv_cache_epoch=all_kv_cache_epoch,
         completed_epochs=all_completed_epochs,
         num_evictions=all_num_evictions,
+        raw_rewards=raw_rewards,
+        response_lens=response_lens,
+        truncated=all_truncated,
+        overlong=overlong,
+        length_bonus=length_bonus,
+        group_meta=group_meta,
     )
     return stats
 
@@ -1158,6 +1320,98 @@ def prep_wandb_metrics(
     return metrics
 
 
+def _sub_agents():
+    if _ROLLOUT_AGENT is None:
+        return []
+    if isinstance(_ROLLOUT_AGENT, WeightedMultiTask):
+        return list(_ROLLOUT_AGENT.agents)
+    return [_ROLLOUT_AGENT]
+
+
+def adaptive_sampling_metrics(stats_by_env: dict[str, dict]) -> dict:
+    """Scalars from the agents' last adaptive collection (agent/adaptive_sampling.py stats)."""
+    metrics = {}
+    total = defaultdict(float)
+    samples_per_prompt = []
+    for env_id, st in stats_by_env.items():
+        finished = st['accepted'] + st['easy'] + st['given_up'] + st['fallback'] + st['pending_dropped']
+        for key in ('prompts_drawn', 'prompts_resumed', 'rounds', 'samples', 'easy', 'given_up',
+                    'carried', 'pending_dropped', 'accepted', 'accepted_first_round',
+                    'fallback', 'evicted', 'slots'):
+            total[key] += st[key]
+        total['finished'] += finished
+        samples_per_prompt.extend(st['samples_per_prompt'])
+        if finished:
+            metrics[f'{env_id}_ngu_give_up_rate'] = st['given_up'] / finished
+            metrics[f'{env_id}_ngu_easy_rate'] = st['easy'] / finished
+    if not total:
+        return metrics
+    finished = max(total['finished'], 1)
+    metrics.update({
+        'ngu_prompts_drawn': total['prompts_drawn'],
+        'ngu_prompts_resumed': total['prompts_resumed'],
+        'ngu_samples_generated': total['samples'],
+        'ngu_samples_per_slot': total['samples'] / max(total['slots'], 1),
+        'ngu_give_up_rate': total['given_up'] / finished,
+        'ngu_easy_rate': total['easy'] / finished,
+        'ngu_carried': total['carried'],
+        'ngu_pending_dropped': total['pending_dropped'],
+        'ngu_accept_rate': total['accepted'] / finished,
+        'ngu_accepted_first_round_frac': total['accepted_first_round'] / max(total['accepted'], 1),
+        'ngu_fallback_groups': total['fallback'],
+        'ngu_evicted_samples': total['evicted'],
+    })
+    if samples_per_prompt:
+        metrics['ngu_mean_samples_per_prompt'] = float(np.mean(samples_per_prompt))
+        metrics['ngu_max_samples_per_prompt'] = float(np.max(samples_per_prompt))
+    return metrics
+
+
+def collect_adaptive_stats() -> dict[str, dict]:
+    """The rank-0 agents' adaptive-sampling stats of the last collection, keyed by env_id."""
+    out = {}
+    for i, agent in enumerate(_sub_agents()):
+        st = getattr(agent, 'adaptive_stats', None)
+        if st:
+            out[getattr(agent, 'env_id', None) or f'agent_{i}'] = st
+    return out
+
+
+def group_algo_metrics(group_stats: RolloutStats) -> dict:
+    """Scalars on length shaping, group sizes and NGU staleness of one collection."""
+    m = {}
+    if group_stats.is_truncated_fraction is not None:
+        m['is_weight_truncated_fraction'] = group_stats.is_truncated_fraction
+    sizes = [len(g) for g in group_stats.rewards]
+    m['mean_group_size'] = float(np.mean(sizes))
+    m['max_group_size'] = int(max(sizes))
+    m['min_group_size'] = int(min(sizes))
+    if group_stats.raw_rewards is not None:
+        flat = lambda xs: [x for g in xs for x in g]  # noqa: E731
+        m['mean_raw_reward'] = float(np.mean(flat(group_stats.raw_rewards)))
+        m['mean_shaped_reward'] = float(np.mean(flat(group_stats.rewards)))
+        m['mean_response_length'] = float(np.mean(flat(group_stats.response_lens)))
+        m['truncated_fraction'] = float(np.mean(flat(group_stats.truncated)))
+        m['mean_overlong_reward'] = float(np.mean(flat(group_stats.overlong)))
+        m['mean_length_bonus'] = float(np.mean(flat(group_stats.length_bonus)))
+    meta = group_stats.group_meta or []
+    if any(g.get('ngu_outcome') for g in meta):
+        n = sum(sizes)
+        m['ngu_stale_sample_fraction'] = sum(g.get('ngu_num_stale') or 0 for g in meta) / max(n, 1)
+        m['ngu_fallback_group_fraction'] = (
+            sum(g.get('ngu_outcome') == 'fallback' for g in meta) / max(len(meta), 1))
+        accepted = [g for g in meta if g.get('ngu_outcome') == 'accept']
+        if accepted:
+            rounds = [g['ngu_rounds'] for g in accepted]
+            m['ngu_mean_accept_rounds'] = float(np.mean(rounds))
+            m['ngu_max_accept_rounds'] = int(max(rounds))
+            for k in (1, 2, 4):
+                m[f'ngu_solved_within_{k}_rounds'] = float(np.mean([r <= k for r in rounds]))
+            m['ngu_mean_collections_per_prompt'] = float(
+                np.mean([g.get('ngu_collections') or 1 for g in accepted]))
+    return m
+
+
 def _collect_rollout_pipeline_metrics() -> dict:
     """Snapshot per-pipeline instrumentation into wandb-loggable scalars.
 
@@ -1244,6 +1498,7 @@ def _collect_rollout_pipeline_metrics() -> dict:
             metrics[f"{env_id}_agent_pgts"] = pgt
             metrics[f"{env_id}_agent_slots"] = slots
         metrics["multitask_total_pgt"] = dist["total_pgt"]
+    metrics.update(adaptive_sampling_metrics(collect_adaptive_stats()))
     return metrics
 
 
@@ -1292,6 +1547,16 @@ def maybe_log_training_metrics(
         'max_inf_prob': group_stats.max_inf_prob,
         'mean_inf_prob': group_stats.mean_inf_prob,
     }
+    metrics.update(group_algo_metrics(group_stats))
+    accept_rounds = [g['ngu_rounds'] for g in (group_stats.group_meta or [])
+                     if g.get('ngu_outcome') == 'accept']
+    if accept_rounds:
+        metrics['ngu_accept_rounds_hist'] = wandb_writer.plot.histogram(
+            wandb_writer.Table(columns=['rounds'], data=[[r] for r in accept_rounds]),
+            'rounds', 'NGU rounds until solved')
+    metrics['group_size_hist'] = wandb_writer.plot.histogram(
+        wandb_writer.Table(columns=['size'], data=[[len(g)] for g in group_stats.rewards]),
+        'size', 'Group sizes (samples per prompt)')
 
     traj_lens = group_stats.traj_lens
     turn_lens = group_stats.turn_lens
@@ -1613,7 +1878,9 @@ def prepare_data_for_update(
 
     with nvtx_range("rl/prepare-data-for-update", time=True):
         with nvtx_range("rl/compute-group-stats", time=True):
-            group_stats = compute_group_stats(rollouts, tokenizer, args.seq_length)
+            group_stats = compute_group_stats(
+                rollouts, tokenizer, args.seq_length, algo=get_group_algo_config(args)
+            )
             # TODO(vitalyk): why do we need global_advantages here? go inside packing
             advantages = global_advantages = torch.tensor(group_stats.advantages, dtype=dtype).cuda()
 
@@ -1651,6 +1918,23 @@ def prepare_data_for_update(
                 f"prepare_data_for_update: 0 usable trajectories from {len(rollouts)} rollout(s). "
                 "All rollouts have empty trajectories."
             )
+        # --grpo-loss-aggregation: per-collection constants (loss tokens / sequences per optimizer
+        # step), from the global rollout list every rank holds
+        aggregation = getattr(args, 'grpo_loss_aggregation', 'legacy')
+        if aggregation != 'legacy':
+            runtime_state.loss_normalizer = make_loss_normalizer(
+                aggregation,
+                [
+                    sum(1 for m in rollout.generation_mask[turn_idx] if m)
+                    if isinstance(rollout, TokenRollout) and rollout.generation_mask is not None
+                    else len(rollout.trajectory[turn_idx])
+                    for rollout, turn_idx in rollout_turns
+                ],
+                steps_per_pass=round(1 / samples_ratio_per_step),
+                const_len=getattr(args, 'grpo_loss_const_length', None) or args.seq_length,
+            )
+        else:
+            runtime_state.loss_normalizer = None
 
         data_parallel_world_size = mpu.get_data_parallel_world_size()
         # The total turn count is data-dependent, so it needs to be padded.
@@ -1956,6 +2240,17 @@ def get_grpo_data_iterator(
         runtime_state.group_stats = group_stats
         runtime_state.example_groups = example_groups
         runtime_state.reset_iteration_counters(iteration)
+        summary = group_algo_metrics(group_stats)
+        summary.update(adaptive_sampling_metrics(collect_adaptive_stats()))
+        summary['mean_reward'] = float(np.mean([np.mean(g) for g in group_stats.rewards]))
+        summary['num_groups'] = len(group_stats.rewards)
+        summary['num_samples'] = sum(len(g) for g in group_stats.rewards)
+        log_single_rank(
+            logger, logging.INFO,
+            f"RL collection {iteration}: " + " ".join(
+                f"{k}={v:.4g}" if isinstance(v, float) else f"{k}={v}"
+                for k, v in sorted(summary.items())),
+        )
 
     maybe_log_training_metrics(
         group_stats=runtime_state.group_stats,

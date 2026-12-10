@@ -1,0 +1,498 @@
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+"""CPU tests of the RL algorithm additions: NGU / dynamic sampling (agent/adaptive_sampling.py),
+advantages, length shaping and loss aggregation (advantages.py), and their wiring in rl_utils.
+
+Async code runs through asyncio.run so no pytest asyncio plugin is needed."""
+
+import asyncio
+import itertools
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+import numpy as np
+import pytest
+import torch
+
+from megatron.rl.advantages import (
+    LengthShapingConfig,
+    anchor_positives,
+    compute_advantages,
+    group_advantages,
+    kimi_length_rewards,
+    length_target_penalty,
+    loss_token_weights,
+    make_loss_normalizer,
+    overlong_reward,
+    shape_group,
+)
+from megatron.rl.agent.adaptive_sampling import (
+    ACCEPT,
+    EASY,
+    UNSOLVED,
+    AdaptiveSamplingConfig,
+    classify_round,
+    ngu_continue,
+)
+from megatron.rl.agent.api import (
+    GroupedRolloutGenerator,
+    GroupedRolloutRequest,
+    GroupRolloutParams,
+    Rollout,
+    RolloutGenerator,
+    RolloutGroup,
+    TokenRollout,
+)
+from megatron.rl.agent.weighted_multi_task import AgentConfig, WeightedMultiTask
+from megatron.rl.inference import ReturnsRaw
+
+K = 4
+
+
+# ============================================================================ advantages
+class TestAdvantages:
+    def test_group_mean_matches_legacy_grpo(self):
+        from megatron.rl import rl_utils
+
+        rewards = [[0.0, 1.0, 1.0, 0.0], [0.2, 0.2, 0.9, 0.1]]
+        turns = [[1, 1, 1, 1], [1, 2, 1, 1]]
+        legacy = rl_utils.calculate_grpo_advantages(rewards, turns)
+        new = compute_advantages(rewards, turns, mode="group_mean", std_norm=True)
+        np.testing.assert_allclose(new, legacy, rtol=1e-12)
+
+    def test_dr_grpo_no_std(self):
+        adv = group_advantages([1.0, 0.0, 0.0, 0.0], std_norm=False)
+        np.testing.assert_allclose(adv, [0.75, -0.25, -0.25, -0.25])
+
+    def test_ngu_anchor_binary_formula(self):
+        # 1 positive among 8 trainable completions plus 8 evicted (stale) failures in the baseline:
+        # r_bar = 1/16; positive keeps 1 - r_bar; each negative -(n+/n-)(1 - r_bar)
+        rewards = [1.0] + [0.0] * 7
+        adv = group_advantages(rewards, mode="ngu_anchor", std_norm=False,
+                               extra_sum=0.0, extra_count=8)
+        r_bar = 1 / 16
+        assert adv[0] == pytest.approx(1 - r_bar)
+        np.testing.assert_allclose(adv[1:], -(1 / 7) * (1 - r_bar))
+        assert adv.sum() == pytest.approx(0.0, abs=1e-12)
+
+    def test_ngu_anchor_without_extras_is_centered(self):
+        rewards = [1.0, 1.0, 0.0, 0.0, 0.0]
+        np.testing.assert_allclose(group_advantages(rewards, mode="ngu_anchor", std_norm=False),
+                                   group_advantages(rewards, std_norm=False))
+
+    def test_ngu_anchor_partial_rewards_sum_zero(self):
+        rewards = [0.0, 0.25, 0.5, 1.0, 0.0, 0.0]
+        adv = group_advantages(rewards, mode="ngu_anchor", std_norm=False,
+                               extra_sum=0.25, extra_count=6)
+        r_bar = (sum(rewards) + 0.25) / 12
+        raw = np.array(rewards) - r_bar
+        pos = raw > 0
+        np.testing.assert_allclose(adv[pos], raw[pos])  # positives anchored
+        assert adv.sum() == pytest.approx(0.0, abs=1e-12)
+        assert (adv[~pos] <= 0).all()
+
+    def test_anchor_without_negatives_unchanged(self):
+        adv = np.array([0.5, 0.5, 0.5])
+        np.testing.assert_allclose(anchor_positives(adv), adv)
+
+    def test_variable_group_sizes_turns_and_zero_mask(self):
+        rewards = [[1.0, 0.0], [1.0, 0.0, 0.0, 0.0, 0.0, 0.0]]
+        turns = [[1, 2], [1, 1, 1, 1, 1, 1]]
+        out = compute_advantages(rewards, turns, mode="group_mean", std_norm=False,
+                                 zero_mask=[[False, True], [False] * 6])
+        assert len(out) == 3 + 6
+        assert out[:3] == [0.5, 0.0, 0.0]  # 2-turn rollout repeats its (zeroed) advantage
+        assert out[3] == pytest.approx(5 / 6)
+
+
+# ============================================================================ length shaping
+class TestLengthShaping:
+    @pytest.mark.parametrize("length, expected", [(50, 0.0), (80, 0.0), (90, -0.5), (100, -1.0),
+                                                  (130, -1.0)])
+    def test_dapo_overlong(self, length, expected):
+        assert overlong_reward(length, max_len=100, buffer=20) == pytest.approx(expected)
+
+    def test_dapo_overlong_off_and_scaled(self):
+        assert overlong_reward(1000, 100, 0) == 0.0
+        assert overlong_reward(95, 100, 20, penalty=0.5) == pytest.approx(-0.375)
+
+    def test_kimi_length_reward(self):
+        # lambda = 0.5 - (len - 10) / 20 -> [0.5, 0.0, -0.5]
+        assert kimi_length_rewards([10, 20, 30], [True, True, True]) == [0.5, 0.0, -0.5]
+        # incorrect responses get min(0, lambda)
+        assert kimi_length_rewards([10, 20, 30], [False, False, False]) == [0.0, 0.0, -0.5]
+        assert kimi_length_rewards([7, 7], [True, False]) == [0.0, 0.0]
+
+    def test_length_target(self):
+        assert length_target_penalty(120, 100, 0.001) == pytest.approx(-0.02)
+        assert length_target_penalty(120, None, 0.001) == 0.0
+
+    def test_shape_group_composition(self):
+        cfg = LengthShapingConfig(overlong_buffer=20, length_penalty_coef=0.1, overlong_filter=True,
+                                  length_target_coef=0.01, length_target=50)
+        shaped = shape_group(raw_rewards=[1.0, 0.0, 1.0], lengths=[10, 90, 100],
+                             truncated=[False, False, True], budgets=[100, 100, 100], cfg=cfg,
+                             targets=[None, 60, None])
+        assert shaped.overlong == [0.0, -0.5, -1.0]
+        lam = [0.5, 0.5 - 80 / 90, -0.5]
+        assert shaped.length_bonus == pytest.approx([0.1 * lam[0], 0.1 * min(0, lam[1]), 0.1 * lam[2]])
+        assert shaped.target_terms == pytest.approx([-0.4, -0.3, -0.5])
+        expect = [r + o + b + t for r, o, b, t in zip(shaped.raw_rewards, shaped.overlong,
+                                                      shaped.length_bonus, shaped.target_terms)]
+        assert shaped.rewards == pytest.approx(expect)
+        assert shaped.zero_advantage == [False, False, True]
+
+    def test_overlong_fixed_max_tokens(self):
+        cfg = LengthShapingConfig(overlong_buffer=10, overlong_max_tokens=50)
+        shaped = shape_group([0.0, 0.0], [45, 60], [False, False], [1000, 1000], cfg)
+        assert shaped.overlong == [-0.5, -1.0]
+
+    def test_env_override_validation(self):
+        base = LengthShapingConfig()
+        assert base.merged({"overlong_buffer": 64}).overlong_buffer == 64
+        assert base.merged(None) is base
+        with pytest.raises(ValueError, match="unknown reward_shaping"):
+            base.merged({"overlong_bufer": 64})
+
+
+# ============================================================================ loss aggregation
+def _simulate_step(per_token_losses, masks, norm, seq_layouts, dp=1):
+    """Megatron's legacy schedule over one optimizer step: each microbatch returns
+    (sum(w * l) * dp * M, 1); the schedule divides by num_tokens and M, data parallel averages."""
+    M = len(per_token_losses)
+    total = 0.0
+    for loss, mask, layout in zip(per_token_losses, masks, seq_layouts):
+        starts, lengths = layout if layout else (None, None)
+        w = loss_token_weights(mask, norm, starts, lengths)
+        out = float((loss * w).sum()) * dp * M
+        total += out / 1 / M
+    return total / dp
+
+
+class TestLossAggregation:
+    def test_token_mean_equals_global_token_mean(self):
+        # two unpacked microbatches of one sequence each: 3 and 1 loss tokens
+        losses = [torch.tensor([[1.0, 2.0, 3.0, 9.0]]), torch.tensor([[5.0, 9.0, 9.0, 9.0]])]
+        masks = [torch.tensor([[1.0, 1.0, 1.0, 0.0]]), torch.tensor([[1.0, 0.0, 0.0, 0.0]])]
+        norm = make_loss_normalizer("token_mean", [3, 1], steps_per_pass=1, const_len=None)
+        assert _simulate_step(losses, masks, norm, [None, None]) == pytest.approx((1 + 2 + 3 + 5) / 4)
+
+    def test_seq_mean_token_mean_packed(self):
+        # one packed bin holding two sequences (inputs 4 and 3 tokens -> 3 and 2 loss positions)
+        loss = torch.tensor([[1.0, 2.0, 3.0, 9.0, 4.0, 6.0]])
+        mask = torch.tensor([[1.0, 1.0, 1.0, 0.0, 1.0, 1.0]])
+        norm = make_loss_normalizer("seq_mean_token_mean", [3, 2], steps_per_pass=1, const_len=None)
+        got = _simulate_step([loss], [mask], norm, [([0, 4], [4, 3])])
+        assert got == pytest.approx(((1 + 2 + 3) / 3 + (4 + 6) / 2) / 2)
+
+    def test_seq_sum_const_dr_grpo(self):
+        losses = [torch.tensor([[1.0, 2.0, 3.0]]), torch.tensor([[5.0, 0.0, 0.0]])]
+        masks = [torch.tensor([[1.0, 1.0, 1.0]]), torch.tensor([[1.0, 0.0, 0.0]])]
+        norm = make_loss_normalizer("seq_sum_const", [3, 1], steps_per_pass=1, const_len=10)
+        assert _simulate_step(losses, masks, norm, [None, None]) == pytest.approx((6 + 5) / (10 * 2))
+
+    def test_steps_per_pass_and_dp(self):
+        # a collection of 8 loss tokens over 2 optimizer steps -> 4 tokens per step; dp scaling cancels
+        norm = make_loss_normalizer("token_mean", [2, 2, 2, 2], steps_per_pass=2, const_len=None)
+        assert norm.tokens_per_step == 4
+        losses = [torch.ones(1, 2), torch.ones(1, 2)]
+        masks = [torch.ones(1, 2), torch.ones(1, 2)]
+        assert _simulate_step(losses, masks, norm, [None, None], dp=4) == pytest.approx(1.0)
+
+    def test_bad_mode(self):
+        with pytest.raises(ValueError):
+            make_loss_normalizer("mean", [1], 1, None)
+
+
+# ============================================================================ adaptive sampling
+def test_classify_round():
+    assert classify_round([1, 1, 1], None, 1.0) == EASY
+    assert classify_round([0, 1, 1], None, 1.0) == ACCEPT
+    assert classify_round([0, 0, 0], None, 1.0) == UNSOLVED
+    assert classify_round([0.5, 0.5], None, 1.0) == UNSOLVED  # partial, equal: unsolved
+    assert classify_round([0, 0, 1], 0.0, 1.0) == ACCEPT  # beats the chain's best
+    assert classify_round([0.5, 0.0], 0.5, 1.0) == UNSOLVED  # varied but not better
+    assert classify_round([1, 1], 0.0, 1.0) == ACCEPT  # later round all correct: still accepted
+
+
+def test_ngu_continue_cap():
+    import random
+
+    rng = random.Random(0)
+    assert not ngu_continue(rng, 0.0, 4, 4, 32)
+    assert not ngu_continue(rng, 0.999999, 32, 4, 32)  # cap reached
+    assert ngu_continue(random.Random(0), 0.999999, 28, 4, 32)
+
+
+def easy(i):
+    return 1.0
+
+
+def hard(i):
+    return 0.0
+
+
+def mixed(i):
+    return float(i % 2)
+
+
+def solved_at(n):
+    return lambda i: 1.0 if i == n else 0.0
+
+
+class ScriptedAgent(RolloutGenerator, GroupedRolloutGenerator):
+    """Prompt j follows scripts[j % len(scripts)]: reward of its i-th sample (across rounds)."""
+
+    env_id: str = "scripted"
+
+    def __init__(self, scripts, env_id="scripted", **kwargs):
+        super().__init__(**kwargs)
+        self._scripts = list(scripts)
+        self._next = 0
+        self.env_id = env_id
+
+    async def get_rollout_response(self, request, inference_request):  # pragma: no cover
+        raise NotImplementedError
+
+    async def get_reward_rollouts(self, request):  # pragma: no cover
+        raise NotImplementedError
+
+    async def prepare_group_rollout(self, request):
+        idx = self._next
+        self._next += 1
+        script = self._scripts[idx % len(self._scripts)]
+        counter = itertools.count()
+
+        async def run_episode():
+            await asyncio.sleep(0)
+            return next(counter)
+
+        async def build_rollout(i):
+            return Rollout(trajectory=[f"p{idx}s{i}"], reward=script(i), env_id=self.env_id,
+                           problem_id=f"p{idx}", policy_epoch=[[(0, 0)]],
+                           kv_cache_epoch=[[(0, 0)]], num_evictions=[0])
+
+        return GroupRolloutParams(run_episode=run_episode, build_rollout=build_rollout)
+
+
+def _request(num_groups, cfg, **kw):
+    return GroupedRolloutRequest(num_groups=num_groups, rollouts_per_group=K,
+                                 inference_interface=MagicMock(spec=ReturnsRaw), adaptive=cfg, **kw)
+
+
+def _collect(agent, request):
+    async def run():
+        return [g async for g in agent.get_grouped_rollouts(request)]
+
+    return asyncio.run(run())
+
+
+def _ids(group):
+    return [r.trajectory[0] for r in group.rollouts]
+
+
+class TestAdaptiveSampling:
+    def test_dynamic_sampling_replaces_uninformative_groups(self):
+        agent = ScriptedAgent([easy, hard, mixed])
+        groups = _collect(agent, _request(3, AdaptiveSamplingConfig(filter_same_reward=True,
+                                                                    max_draws_per_group=8)))
+        assert len(groups) == 3
+        for g in groups:
+            assert len(g) == K and g.ngu_outcome == "accept"
+            assert np.std([r.reward for r in g.rollouts]) > 0
+        st = agent.adaptive_stats
+        assert st["accepted"] == 3 and st["easy"] >= 1 and st["given_up"] >= 1
+        assert st["prompts_drawn"] == st["accepted"] + st["easy"] + st["given_up"]
+
+    def test_filter_flag_alone_routes_to_dynamic_sampling(self):
+        agent = ScriptedAgent([easy, mixed])
+        request = GroupedRolloutRequest(num_groups=2, rollouts_per_group=K,
+                                        inference_interface=MagicMock(spec=ReturnsRaw),
+                                        filter_groups_with_same_reward=True)
+        groups = _collect(agent, request)
+        assert len(groups) == 2 and all(g.ngu_outcome == "accept" for g in groups)
+
+    def test_ngu_resamples_hard_prompt_until_solved(self):
+        agent = ScriptedAgent([solved_at(9)])  # first success in round 3 (samples 8..11)
+        cfg = AdaptiveSamplingConfig(ngu_p=0.999999, ngu_max_samples=64)
+        (group,) = _collect(agent, _request(1, cfg))
+        assert group.ngu_outcome == "accept" and group.ngu_rounds == 3 and len(group) == 3 * K
+        assert _ids(group) == [f"p0s{i}" for i in range(12)]
+        assert [r.reward for r in group.rollouts].count(1.0) == 1
+        assert group.ngu_baseline_count == 0 and group.ngu_num_stale == 0
+        assert agent.adaptive_stats["accept_rounds"] == [3]
+
+    def test_ngu_cap_and_give_up(self):
+        agent = ScriptedAgent([hard, hard, hard, mixed])
+        cfg = AdaptiveSamplingConfig(ngu_p=0.999999, ngu_max_samples=12, max_draws_per_group=4)
+        (group,) = _collect(agent, _request(1, cfg))
+        st = agent.adaptive_stats
+        assert st["given_up"] == 3 and st["accepted"] == 1
+        assert st["samples_per_prompt"] == [12, 12, 12, 4]  # capped at 12 samples per prompt
+        assert _ids(group)[0] == "p3s0"
+
+    def test_ngu_without_resampling_is_dapo(self):
+        agent = ScriptedAgent([solved_at(5), mixed])
+        cfg = AdaptiveSamplingConfig(filter_same_reward=True)
+        (group,) = _collect(agent, _request(1, cfg))
+        assert agent.adaptive_stats["given_up"] == 1 and _ids(group)[0] == "p1s0"
+
+    def test_give_up_coin_is_seeded_and_geometric(self):
+        p = 0.75
+
+        def run(seed):
+            agent = ScriptedAgent([hard])
+            cfg = AdaptiveSamplingConfig(ngu_p=p, ngu_max_samples=10_000, max_draws_per_group=2,
+                                         seed=seed)
+            _collect(agent, _request(400, cfg))
+            return agent.adaptive_stats["samples_per_prompt"]
+
+        a, b, c = run(1), run(1), run(2)
+        assert a == b and a != c
+        # every prompt is hard: samples / K is geometric with mean 1 / (1 - p) = 4
+        assert np.mean(a) / K == pytest.approx(1 / (1 - p), rel=0.1)
+
+    def test_fallback_when_every_prompt_is_easy(self):
+        agent = ScriptedAgent([easy])
+        cfg = AdaptiveSamplingConfig(filter_same_reward=True, max_draws_per_group=3)
+        (group,) = _collect(agent, _request(1, cfg))
+        assert group.ngu_outcome == "fallback" and len(group) == K
+        assert agent.adaptive_stats["easy"] == 2 and agent.adaptive_stats["fallback"] == 1
+
+    def test_async_lite_carry_over_and_staleness(self):
+        # prompt 0 is first solved at sample 9 (its third round); one round per collection
+        agent = ScriptedAgent([solved_at(9), mixed, mixed, mixed])
+        cfg = AdaptiveSamplingConfig(ngu_p=0.999999, ngu_max_samples=64,
+                                     ngu_rounds_per_collection=1, ngu_staleness=1)
+        c0 = _collect(agent, _request(1, cfg))
+        assert agent.adaptive_stats["carried"] == 1 and len(agent._ngu_pending) == 1
+        assert _ids(c0[0])[0] == "p1s0"  # the slot drew a fresh prompt meanwhile
+        c1 = _collect(agent, _request(1, cfg))
+        assert agent.adaptive_stats["prompts_resumed"] == 1 and agent.adaptive_stats["carried"] == 1
+        assert _ids(c1[0])[0] == "p2s0"
+        (g,) = _collect(agent, _request(1, cfg))
+        # collection 2 resumes and solves prompt 0: its collection-0 round is older than
+        # staleness 1 -> evicted (counted in the baseline), collection-1 round kept as stale
+        assert g.ngu_outcome == "accept" and g.ngu_rounds == 3 and g.ngu_collections == 3
+        assert _ids(g) == [f"p0s{i}" for i in range(4, 12)]
+        assert g.ngu_baseline_count == K and g.ngu_baseline_sum == 0.0
+        assert g.ngu_num_stale == K and g.ngu_num_evicted == K
+        assert not agent._ngu_pending
+
+    def test_weighted_multi_task_forwards_adaptive(self):
+        wmt = WeightedMultiTask([
+            AgentConfig(agent_type=ScriptedAgent, agent_args={"scripts": [easy, mixed], "env_id": "a"},
+                        weight=1.0),
+            AgentConfig(agent_type=ScriptedAgent, agent_args={"scripts": [hard, mixed], "env_id": "b"},
+                        weight=1.0),
+        ])
+        a, b = wmt.agents
+        groups = _collect(wmt, _request(4, AdaptiveSamplingConfig(filter_same_reward=True)))
+        assert len(groups) == 4
+        assert {g.rollouts[0].env_id for g in groups} == {"a", "b"}
+        assert a.adaptive_stats["easy"] >= 1 and b.adaptive_stats["given_up"] >= 1
+
+    def test_streaming_rejected(self):
+        agent = ScriptedAgent([mixed])
+        with pytest.raises(AssertionError, match="synchronous"):
+            _collect(agent, _request(1, AdaptiveSamplingConfig(ngu_p=0.5), streaming=True))
+
+
+# ============================================================================ rl_utils wiring
+class _Tok:
+    eod = 2
+    pad = 0
+    bos = None
+
+    def detokenize(self, ids):
+        return " ".join(map(str, ids))
+
+
+def _token_rollout(reward, prompt_len, gen_len, finished=True, env_id="math", seq_len=64):
+    gen = [5] * (gen_len - 1) + [2 if finished else 5]
+    return TokenRollout(trajectory=[[1] * prompt_len + gen], reward=reward,
+                        generation_mask=[[False] * prompt_len + [True] * gen_len],
+                        logprobs=[[-0.1] * gen_len], env_id=env_id,
+                        policy_epoch=[[(0, 0)]], kv_cache_epoch=[[(0, 0)]], num_evictions=[0])
+
+
+class TestRLUtilsWiring:
+    def test_compute_group_stats_ngu_anchor_and_shaping(self):
+        from megatron.rl import rl_utils
+
+        seq_len = 64
+        g1 = RolloutGroup(rollouts=[_token_rollout(1.0, 8, 10), _token_rollout(0.0, 8, 20),
+                                    _token_rollout(0.0, 8, 56, finished=False)],
+                          ngu_baseline_sum=0.0, ngu_baseline_count=3, ngu_outcome="accept",
+                          ngu_rounds=2, ngu_samples=6)
+        g2 = [_token_rollout(1.0, 8, 4, env_id="code"), _token_rollout(0.0, 8, 6, env_id="code")]
+        algo = rl_utils.GroupAlgoConfig(
+            advantage_mode="ngu_anchor", std_norm=False,
+            shaping=LengthShapingConfig(overlong_buffer=16, overlong_filter=True),
+            shaping_by_env={"code": LengthShapingConfig()},
+        )
+        stats = rl_utils.compute_group_stats([g1, g2], _Tok(), seq_len, algo=algo)
+        assert stats.response_lens == [[10, 20, 56], [4, 6]]
+        assert stats.truncated == [[False, False, True], [False, False]]
+        assert stats.overlong[0] == [0.0, 0.0, -1.0]  # 56 tokens = the whole budget 64 - 8
+        assert stats.overlong[1] == [0.0, 0.0]  # env override: no shaping for "code"
+        shaped = [1.0, 0.0, -1.0]
+        r_bar = sum(shaped) / 6
+        assert stats.advantages[0] == pytest.approx(1.0 - r_bar)
+        assert stats.advantages[2] == 0.0  # overlong filter
+        assert stats.advantages[3:] == pytest.approx([0.5, -0.5])
+        m = rl_utils.group_algo_metrics(stats)
+        assert m["max_group_size"] == 3 and m["truncated_fraction"] == pytest.approx(0.2)
+        assert m["ngu_mean_accept_rounds"] == 2.0
+
+    def test_env_config_reward_shaping(self, tmp_path):
+        from megatron.rl import rl_utils
+
+        env = tmp_path / "envs.yaml"
+        env.write_text(
+            "- agent_type: X\n  agent_args: {env_id: math}\n  weight: 1.0\n"
+            "  reward_shaping: {overlong_buffer: 128, length_penalty_coef: 0.05}\n"
+            "- agent_type: Y\n  agent_args: {env_id: code}\n  weight: 1.0\n")
+        args = SimpleNamespace(langrl_env_config=str(env), rl_overlong_buffer=0,
+                               grpo_advantage_mode="ngu_anchor", grpo_adv_std_norm=False)
+        algo = rl_utils.get_group_algo_config(args)
+        assert algo.advantage_mode == "ngu_anchor" and not algo.std_norm
+        assert algo.shaping_for("math").overlong_buffer == 128
+        assert algo.shaping_for("math").length_penalty_coef == 0.05
+        assert algo.shaping_for("code").overlong_buffer == 0
+
+    def test_adaptive_config_from_args(self):
+        from megatron.rl import rl_utils
+
+        assert rl_utils.get_adaptive_sampling_config(SimpleNamespace()) is None
+        cfg = rl_utils.get_adaptive_sampling_config(SimpleNamespace(
+            grpo_ngu_p=0.5, grpo_ngu_max_samples=32, grpo_ngu_staleness=2, seed=7))
+        assert cfg.ngu_p == 0.5 and cfg.ngu_max_samples == 32 and cfg.ngu_staleness == 2
+        assert cfg.seed == 7
+
+    def test_rollout_agent_persists_across_collections(self, monkeypatch):
+        from megatron.rl import rl_utils
+
+        made, requests = [], []
+
+        class Agent:
+            def get_grouped_rollouts(self, request):
+                requests.append(request)
+                return object()
+
+        def get_agent(_args, parallel_generation_tasks=None):
+            made.append(1)
+            return Agent()
+
+        monkeypatch.setattr(rl_utils, "_ROLLOUT_GENERATOR", None)
+        monkeypatch.setattr(rl_utils, "_ROLLOUT_AGENT", None)
+        monkeypatch.setattr(rl_utils, "get_agent", get_agent)
+        args = SimpleNamespace(
+            rl_partial_rollouts=False, rl_submission_granularity="B",
+            rl_consumption_granularity="B", rl_generation_lag=0, grpo_prompts_per_step=2,
+            grpo_group_size=4, rl_default_temperature=1.0, inference_max_seq_length=16,
+            rl_default_top_p=1.0, rl_default_top_k=0, grpo_filter_groups_with_same_reward=False,
+            grpo_ngu_p=0.5)
+        for _ in range(3):
+            rl_utils.get_rollout_generator(args, ReturnsRaw(), 2, 4)
+        assert len(made) == 1 and len(requests) == 3
+        assert requests[-1].adaptive is not None and requests[-1].adaptive.ngu_p == 0.5

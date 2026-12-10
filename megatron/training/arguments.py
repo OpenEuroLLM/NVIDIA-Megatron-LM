@@ -959,6 +959,15 @@ def validate_args(args, defaults={}):
             "--rl-fused-logprobs: set --output-z-loss-coeff 0 (the fused kernel adds the z-loss to its gradient)"
 
     if args.perform_rl_step:
+        if getattr(args, 'grpo_loss_aggregation', 'legacy') != 'legacy':
+            assert args.context_parallel_size == 1, \
+                "--grpo-loss-aggregation other than legacy is implemented for context_parallel_size 1"
+            assert not args.calculate_per_token_loss, \
+                "--grpo-loss-aggregation sets its own normalization; drop --calculate-per-token-loss"
+        if args.grpo_ngu_p > 0 or args.grpo_filter_groups_with_same_reward:
+            assert not args.rl_partial_rollouts, \
+                "dynamic sampling / NGU need synchronous collections (no --rl-partial-rollouts)"
+            assert 0.0 <= args.grpo_ngu_p < 1.0, "--grpo-ngu-p must be in [0, 1)"
         num_generated_samples_per_inference_iteration = (
             args.grpo_samples_per_iteration * args.grpo_iterations)
 
@@ -3359,7 +3368,65 @@ def _add_rl_args(parser):
     group.add_argument('--grpo-entropy-term-weight', type=float, default=0.0,
                        help="Entropy term weight in GRPO loss.")
     group.add_argument('--grpo-filter-groups-with-same-reward', action='store_true',
-                       help="Filter groups with same reward.")
+                       help="DAPO dynamic sampling: drop groups whose rewards are all equal and draw new "
+                            "prompts until grpo_prompts_per_step informative groups are collected "
+                            "(megatron/rl/agent/adaptive_sampling.py; synchronous collections only).")
+    # Adaptive sampling, advantages, length shaping and loss aggregation
+    # (megatron/rl/agent/adaptive_sampling.py, megatron/rl/advantages.py).
+    group.add_argument('--grpo-ngu-p', type=float, default=0.0,
+                       help='Never Give Up (arXiv 2609.13443): probability of sampling another round of '
+                            'grpo_group_size completions for a prompt whose completions all failed '
+                            '(geometric, mean K/(1-p) samples). 0 disables NGU. Implies dynamic sampling.')
+    group.add_argument('--grpo-ngu-max-samples', type=int, default=None,
+                       help='NGU: hard cap on the samples drawn for one prompt (default 8 x grpo_group_size).')
+    group.add_argument('--grpo-ngu-staleness', type=int, default=1,
+                       help='NGU: completions generated more than this many collections ago leave the '
+                            'trainable group (their rewards stay in the baseline).')
+    group.add_argument('--grpo-ngu-success-threshold', type=float, default=1.0,
+                       help='A completion with reward >= this counts as correct (NGU easy-prompt filter, '
+                            'Kimi length reward). For partial rewards set it to the full score.')
+    group.add_argument('--grpo-ngu-rounds-per-collection', type=int, default=0,
+                       help='NGU: rounds a prompt may use within one collection before it is carried over '
+                            'to the next collection (async-lite). 0: keep sampling within the collection '
+                            'until solved, given up or capped (synchronous NGU).')
+    group.add_argument('--grpo-dynamic-sampling-max-draws', type=int, default=4,
+                       help='Dynamic sampling / NGU: prompts one output group may draw per collection '
+                            'before it accepts an uninformative group.')
+    group.add_argument('--grpo-advantage-mode', type=str, default='group_mean',
+                       choices=['group_mean', 'ngu_anchor'],
+                       help='group_mean: A = r - mean(r); ngu_anchor: baseline over every sample of the '
+                            'prompt incl. evicted stale ones, positives kept, negatives rescaled so the '
+                            'group sums to zero (NGU "anchoring the positives").')
+    group.add_argument('--grpo-adv-std-norm', action=argparse.BooleanOptionalAction, type=bool,
+                       default=True,
+                       help='Divide group advantages by the group reward std (GRPO). '
+                            '--no-grpo-adv-std-norm is Dr. GRPO (arXiv 2503.20783).')
+    group.add_argument('--grpo-loss-aggregation', type=str, default='legacy',
+                       choices=['legacy', 'token_mean', 'seq_mean_token_mean', 'seq_sum_const'],
+                       help='legacy: token mean per microbatch / packing bin, averaged over microbatches; '
+                            'token_mean: every loss token of the collection weighs the same (DAPO); '
+                            'seq_mean_token_mean: mean of per-sequence token means (GRPO); '
+                            'seq_sum_const: per-sequence token sums / --grpo-loss-const-length (Dr. GRPO).')
+    group.add_argument('--grpo-loss-const-length', type=int, default=None,
+                       help='Constant length of seq_sum_const (default: seq_length).')
+    group.add_argument('--rl-overlong-buffer', type=int, default=0,
+                       help='DAPO overlong reward shaping: soft penalty ramping to -rl_overlong_penalty over '
+                            'the last this-many tokens before the response budget. 0 disables.')
+    group.add_argument('--rl-overlong-penalty', type=float, default=1.0,
+                       help='DAPO overlong reward shaping: penalty at / beyond the budget.')
+    group.add_argument('--rl-overlong-max-tokens', type=int, default=None,
+                       help='DAPO overlong L_max (default: each rollout\'s own budget, seq_length - prompt).')
+    group.add_argument('--rl-overlong-filter', action=argparse.BooleanOptionalAction, type=bool,
+                       default=False,
+                       help='DAPO overlong filtering: truncated responses get advantage 0.')
+    group.add_argument('--rl-length-penalty-coef', type=float, default=0.0,
+                       help='Kimi k1.5 group-relative length reward weight (correct: lambda, incorrect: '
+                            'min(0, lambda), lambda = 0.5 - (len - min)/(max - min)). 0 disables.')
+    group.add_argument('--rl-length-target-coef', type=float, default=0.0,
+                       help='L1-Exact length control: reward -= coef x |len - target| for rollouts with a '
+                            'token budget (rollout.length_budget or --rl-length-target). 0 disables.')
+    group.add_argument('--rl-length-target', type=int, default=None,
+                       help='Default token budget of --rl-length-target-coef.')
     group.add_argument('--langrl-env-config', type=str, default=None,
                        help="Path to YAML config file for RL environment configuration.")
     group.add_argument('--rl-default-temperature', type=float, default=1.0,
