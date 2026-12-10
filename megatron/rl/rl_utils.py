@@ -987,6 +987,23 @@ def calculate_grpo_advantages(rewards: list[list[float]], num_turns: list[list[i
     return ((rewards - reward_means) / (1e-4 + reward_stds)).tolist()
 
 
+def drop_infra_error_rollouts(rollouts: GroupedRollouts) -> tuple[list, int]:
+    """Remove rollouts flagged ``infra_error`` (e.g. a lost sandbox server) from their groups
+    instead of training on their meaningless 0 reward; groups left empty disappear."""
+    out, dropped = [], 0
+    for group in rollouts:
+        keep = [r for r in group if not getattr(r, 'infra_error', None)]
+        dropped += len(group) - len(keep)
+        if len(keep) == len(group):
+            out.append(group)
+        elif keep:
+            out.append(group.model_copy(update={'rollouts': keep})
+                       if isinstance(group, RolloutGroup) else keep)
+    if not out:
+        raise RuntimeError(f"all {dropped} rollouts of the collection had infrastructure errors")
+    return out, dropped
+
+
 def rollout_length_info(rollout, eod: int | None, seq_len: int) -> tuple[int, bool, int]:
     """(generated tokens, truncated, generation budget) of a rollout.
 
@@ -1340,7 +1357,7 @@ def adaptive_sampling_metrics(stats_by_env: dict[str, dict]) -> dict:
         finished = st['accepted'] + st['easy'] + st['given_up'] + st['fallback'] + st['pending_dropped']
         for key in ('prompts_drawn', 'prompts_resumed', 'rounds', 'samples', 'easy', 'given_up',
                     'carried', 'pending_dropped', 'accepted', 'accepted_first_round',
-                    'fallback', 'evicted', 'slots'):
+                    'fallback', 'evicted', 'slots', 'infra_errors'):
             total[key] += st[key]
         total['finished'] += finished
         samples_per_prompt.extend(st['samples_per_prompt'])
@@ -1363,6 +1380,7 @@ def adaptive_sampling_metrics(stats_by_env: dict[str, dict]) -> dict:
         'ngu_accepted_first_round_frac': total['accepted_first_round'] / max(total['accepted'], 1),
         'ngu_fallback_groups': total['fallback'],
         'ngu_evicted_samples': total['evicted'],
+        'infra_error_samples': total['infra_errors'],
     })
     if samples_per_prompt:
         metrics['ngu_mean_samples_per_prompt'] = float(np.mean(samples_per_prompt))
@@ -1880,6 +1898,10 @@ def prepare_data_for_update(
     dtype = torch.bfloat16 if args.bf16 else (torch.float16 if args.fp16 else torch.float32)
 
     with nvtx_range("rl/prepare-data-for-update", time=True):
+        rollouts, num_infra = drop_infra_error_rollouts(rollouts)
+        if num_infra:
+            log_single_rank(logger, logging.WARNING,
+                            f"dropped {num_infra} rollout(s) with infrastructure errors")
         with nvtx_range("rl/compute-group-stats", time=True):
             group_stats = compute_group_stats(
                 rollouts, tokenizer, args.seq_length, algo=get_group_algo_config(args)

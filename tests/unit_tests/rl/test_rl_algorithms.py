@@ -392,6 +392,38 @@ class TestAdaptiveSampling:
         (group,) = _collect(agent, _request(1, cfg))
         assert agent.adaptive_stats["prompts_resumed"] == 1 and agent.adaptive_stats["rounds"] == 2
 
+    def test_infra_errors_are_dropped_not_zero_reward(self):
+        # samples 0 and 1 of every round fail on infrastructure: they never enter the group
+        agent = ScriptedAgent([mixed])
+        orig = agent.prepare_group_rollout
+
+        async def prepare(request):
+            params = await orig(request)
+
+            async def build(i):
+                r = await params.build_rollout(i)
+                if i % 4 < 2:
+                    r.infra_error = "sandbox lost"
+                return r
+
+            return GroupRolloutParams(run_episode=params.run_episode, build_rollout=build)
+
+        agent.prepare_group_rollout = prepare
+        (g,) = _collect(agent, _request(1, AdaptiveSamplingConfig(filter_same_reward=True)))
+        assert len(g) == 2 and _ids(g) == ["p0s2", "p0s3"]
+        assert agent.adaptive_stats["infra_errors"] == 2 and g.ngu_samples == 2
+
+    def test_drop_infra_error_rollouts(self):
+        from megatron.rl import rl_utils
+
+        bad = _token_rollout(0.0, 4, 4)
+        bad.infra_error = "lost"
+        groups = [RolloutGroup(rollouts=[_token_rollout(1.0, 4, 4), bad]), [bad]]
+        out, n = rl_utils.drop_infra_error_rollouts(groups)
+        assert n == 2 and len(out) == 1 and len(out[0]) == 1
+        with pytest.raises(RuntimeError):
+            rl_utils.drop_infra_error_rollouts([[bad]])
+
     def test_weighted_multi_task_forwards_adaptive(self):
         wmt = WeightedMultiTask([
             AgentConfig(agent_type=ScriptedAgent, agent_args={"scripts": [easy, mixed], "env_id": "a"},

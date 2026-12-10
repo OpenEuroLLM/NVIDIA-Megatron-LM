@@ -82,6 +82,12 @@ def scalar_reward(reward: Any) -> float:
     return float(reward)
 
 
+def is_infra_error(rollout) -> bool:
+    """A rollout whose reward is meaningless because the infrastructure failed (the agent sets
+    ``rollout.infra_error``, e.g. a lost sandbox server): dropped, never a 0 reward."""
+    return bool(getattr(rollout, "infra_error", None))
+
+
 def classify_round(
     rewards: list[float], best_before: float | None, threshold: float, tol: float = 1e-6
 ) -> str:
@@ -147,6 +153,7 @@ def new_adaptive_stats() -> dict:
         "accepted_first_round": 0,
         "fallback": 0,
         "evicted": 0,
+        "infra_errors": 0,
         # rounds (counted over the prompt's whole chain) at which accepted prompts were solved
         "accept_rounds": [],
         # samples used by every finished prompt (accepted, easy, given up, fallback)
@@ -208,9 +215,17 @@ async def _fill_slot(agent, request, cfg: AdaptiveSamplingConfig, collection: in
             round_rollouts = await _run_round(state, k, sem)
             rounds_here += 1
             state.rounds += 1
-            state.samples += k
             stats["rounds"] += 1
             stats["samples"] += k
+            valid = [r for r in round_rollouts if not is_infra_error(r)]
+            stats["infra_errors"] += len(round_rollouts) - len(valid)
+            if not valid:  # the whole round failed on infrastructure: no information, redraw
+                if last_draw:
+                    stats["fallback"] += 1
+                    return _emit(state, collection, "fallback", rollouts=round_rollouts)
+                break
+            round_rollouts = valid
+            state.samples += len(valid)
             rewards = [scalar_reward(r.reward) for r in round_rollouts]
             verdict = classify_round(rewards, state.best, cfg.ngu_success_threshold,
                                      cfg.reward_tol)
