@@ -26,6 +26,7 @@ from megatron.core.transformer.moe.moe_utils import (
     uses_quantile_balancing,
     z_loss_func,
 )
+from megatron.core.transformer.moe import rl_routing_replay
 from megatron.core.transformer.moe.router_replay import RouterReplay
 from megatron.core.transformer.transformer_config import TransformerConfig
 
@@ -888,6 +889,7 @@ class TopKRouter(Router):
             assert (
                 padding_mask is None
             ), "Quantile balancing routing does not support padding masks yet."
+            assert not rl_routing_replay.active(), "RL routing replay: quantile balancing not supported"
             probs, routing_map = self.quantile_balancing(logits)
         elif self.config.moe_router_stay_bonus:
             # routing locality on the plain top-k path: the selection on score (+ expert bias) + the stay bonus
@@ -909,6 +911,24 @@ class TopKRouter(Router):
                 precomputed_indices=indices,
             )
             self._log_stay_rate(indices)
+        elif (forced := rl_routing_replay.get_target(self.layer_number, logits.shape[0])) is not None:
+            # RL routing replay (oellm): the rollout engine's choices where given, own top-k elsewhere
+            with torch.no_grad():
+                lf = logits.detach().float()
+                scores = torch.sigmoid(lf) if self.score_function == "sigmoid" else torch.softmax(lf, -1)
+                if self.expert_bias is not None:
+                    scores = scores + self.expert_bias.float()
+                own = scores.topk(self.topk, dim=-1).indices
+                indices = rl_routing_replay.merge(scores, own, forced)
+            probs, routing_map = topk_routing_with_score_function(
+                logits,
+                self.topk,
+                use_pre_softmax=self.config.moe_router_pre_softmax,
+                scaling_factor=self.config.moe_router_topk_scaling_factor,
+                score_function=self.score_function,
+                fused=False,
+                precomputed_indices=indices,
+            )
         else:
             probs, routing_map = topk_routing_with_score_function(
                 logits,

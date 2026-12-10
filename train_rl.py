@@ -20,6 +20,8 @@ from megatron.rl.rl_utils import (
     get_logprobs,
     get_rl_runtime_state,
     load_packed_data_by_index,
+    set_routing_replay_for_bin,
+    sft_token_weights,
 )
 from megatron.training import get_args, get_timers, pretrain, print_rank_0
 from megatron.training.utils import is_hybrid_model
@@ -237,6 +239,7 @@ def forward_step(data_iterator, model: GPTModel, loss_only: bool = False):
             seq_indices,
             packed_seq_params,
         ) = load_packed_data_by_index(bin_tensor.item(), runtime_state.packing_context, args.rl_inference_logprobs_is_correction)
+        set_routing_replay_for_bin(bin_tensor.item(), runtime_state.packing_context)
 
         runtime_state.increment_sequences(len(seq_indices))
     else:
@@ -334,6 +337,11 @@ def forward_step(data_iterator, model: GPTModel, loss_only: bool = False):
                     seq_lengths=seq_lengths,
                 )
             )
+            if args.rl_use_sequence_packing:
+                # RLTL;DR: plain likelihood (SFT) on the insight tokens of internalization samples
+                sft_w = sft_token_weights(bin_tensor.item(), runtime_state.packing_context, loss_mask)
+                if sft_w is not None:
+                    loss = torch.where(sft_w > 0, -sft_w.to(loss.dtype) * current_logprobs, loss)
             output_tensor = loss
 
     token_weights = None

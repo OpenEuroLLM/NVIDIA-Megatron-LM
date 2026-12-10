@@ -964,6 +964,18 @@ def validate_args(args, defaults={}):
                 "--grpo-loss-aggregation other than legacy is implemented for context_parallel_size 1"
             assert not args.calculate_per_token_loss, \
                 "--grpo-loss-aggregation sets its own normalization; drop --calculate-per-token-loss"
+        if args.rl_tldr:
+            assert args.rl_use_sequence_packing, "--rl-tldr needs --rl-use-sequence-packing"
+        if args.rl_collection_deadline_frac > 0:
+            assert args.rl_generation_segment_tokens > 0, \
+                "--rl-collection-deadline-frac acts between segments: set --rl-generation-segment-tokens"
+            assert not args.rl_partial_rollouts, "--rl-collection-deadline-frac: synchronous collections"
+        if args.rl_routing_replay != 'off':
+            assert args.rl_use_sequence_packing, "--rl-routing-replay needs --rl-use-sequence-packing"
+            assert args.pipeline_model_parallel_size == 1 and args.context_parallel_size == 1 and \
+                (args.tensor_model_parallel_size == 1 or not args.sequence_parallel), \
+                "--rl-routing-replay: the router must see whole packed bins (PP 1, CP 1, no SP)"
+            assert not args.moe_router_fusion, "--rl-routing-replay: no fused router top-k"
         if args.grpo_ngu_p > 0 or args.grpo_filter_groups_with_same_reward:
             assert not args.rl_partial_rollouts, \
                 "dynamic sampling / NGU need synchronous collections (no --rl-partial-rollouts)"
@@ -3427,6 +3439,56 @@ def _add_rl_args(parser):
                             'token budget (rollout.length_budget or --rl-length-target). 0 disables.')
     group.add_argument('--rl-length-target', type=int, default=None,
                        help='Default token budget of --rl-length-target-coef.')
+    group.add_argument('--rl-generation-segment-tokens', type=int, default=0,
+                       help='vLLM backend: generate in segments of this many tokens (0 = one request). '
+                            'Needed by the collection deadline and the marker-gated abort, which act '
+                            'between segments.')
+    group.add_argument('--rl-abort-after-tokens', type=int, default=0,
+                       help='DUET-style abort: stop a completion that has no answer marker '
+                            '(--rl-abort-markers) after this many generated tokens (finish "abort"; '
+                            'it trains as a truncated sample). 0 = off.')
+    group.add_argument('--rl-abort-trailing-tokens', type=int, default=0,
+                       help='DUET-style trimming: stop a completion this many tokens after its first '
+                            'answer marker. 0 = off.')
+    group.add_argument('--rl-abort-markers', nargs='*', default=None,
+                       help='Answer markers of the abort rules (default: </think> and \\boxed).')
+    group.add_argument('--rl-collection-deadline-frac', type=float, default=0.0,
+                       help='Async-lite deadline: once this fraction of the collection\'s groups is '
+                            'complete, in-flight completions stop at their next segment; cut completions '
+                            'are masked (or carried, --rl-deadline-carry). 0 = off. Needs adaptive '
+                            'sampling\'s synchronous collections and --rl-generation-segment-tokens.')
+    group.add_argument('--rl-deadline-carry', action='store_true',
+                       help='Continue deadline-cut completions in the next collection (single-turn '
+                            'agents; importance-corrected with their recorded per-segment logprobs).')
+    group.add_argument('--rl-deadline-max-staleness', type=int, default=1,
+                       help='Carried deadline-cut completions older than this many collections are '
+                            'dropped.')
+    group.add_argument('--grpo-positive-ratio-filter', type=float, default=0.0,
+                       help='Positive-ratio filtering (RLTL;DR A.3.2): zero randomly chosen negative '
+                            'advantages until this fraction of the nonzero ones is positive. 0 = off.')
+    group.add_argument('--rl-tldr', action='store_true',
+                       help='RLTL;DR (arXiv 2609.37633): grpo_group_size sequential attempts per task '
+                            'with self-generated insights after failures (in context while the success '
+                            'rate is <= --rl-tldr-success-cap) and an SFT loss on the insights given the '
+                            'task. Needs the vLLM backend and sequence packing.')
+    group.add_argument('--rl-tldr-success-cap', type=float, default=0.5)
+    group.add_argument('--rl-tldr-insight-tokens', type=int, default=4096,
+                       help='RLTL;DR: generation budget of one insight (thinking + JSON).')
+    group.add_argument('--rl-tldr-sft-weight', type=float, default=0.5,
+                       help='RLTL;DR: lambda of the insight SFT loss.')
+    group.add_argument('--rl-routing-replay', type=str, default='off', choices=['off', 'on'],
+                       help='Routing replay: force the MoE expert choices the rollout engine recorded '
+                            '(vLLM --enable-return-routed-experts; all of them or, with the server\'s '
+                            'OELLM_ROUTING_REPLAY=threshold, those with a selection margin below its tau) '
+                            'in the old-logprob and training forward passes. Needs sequence packing.')
+    group.add_argument('--rl-routing-replay-tau', type=float, default=0.02,
+                       help='Routing replay: margin threshold for the statistics (flips the server\'s '
+                            'threshold mode would leave unforced); use the server\'s tau.')
+    group.add_argument('--rl-routing-replay-compare', action='store_true',
+                       help='Routing replay diagnostic: also compute pi_old without replay and log its '
+                            'mismatch to the engine logprobs (noreplay_*; one extra forward per collection).')
+    group.add_argument('--rl-routing-replay-layer-offset', type=int, default=1,
+                       help='Routing replay: Megatron layer_number = engine layer index + this.')
     group.add_argument('--langrl-env-config', type=str, default=None,
                        help="Path to YAML config file for RL environment configuration.")
     group.add_argument('--rl-default-temperature', type=float, default=1.0,

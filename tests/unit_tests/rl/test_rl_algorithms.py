@@ -558,3 +558,323 @@ class TestRLUtilsWiring:
             rl_utils.get_rollout_generator(args, ReturnsRaw(), 2, 4)
         assert len(made) == 1 and len(requests) == 3
         assert requests[-1].adaptive is not None and requests[-1].adaptive.ngu_p == 0.5
+
+
+# ============================================================================ routing replay
+class TestRoutingReplayData:
+    def _vllm_hook(self):
+        import importlib.util
+        from pathlib import Path
+
+        path = (Path(__file__).resolve().parents[5] / "submodules/vllm/vllm/model_executor/layers"
+                / "oellm_routing_replay.py")
+        if not path.exists():
+            pytest.skip("vLLM submodule not checked out")
+        spec = importlib.util.spec_from_file_location("oellm_routing_replay", path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    def test_vllm_margin_and_threshold_capture(self):
+        mod = self._vllm_hook()
+        scores = torch.tensor([[0.9, 0.8, 0.79, 0.1], [0.9, 0.5, 0.1, 0.0]])
+        m = mod.selection_margin(scores, 2)
+        torch.testing.assert_close(m, torch.tensor([0.01, 0.4]))
+        captured = []
+        moe = SimpleNamespace(_replay_margin=m)
+        cap = mod._MarginCapture(captured.append, moe)
+        mod.TAU = 0.05
+        cap(torch.tensor([[0, 1], [0, 1]], dtype=torch.int32))
+        assert captured[0].tolist() == [[0, 1], [mod.SENTINEL, mod.SENTINEL]]
+
+    def test_sparse_rows_drop_sentinel_and_non_moe_layers(self):
+        mod = self._vllm_hook()
+        dense = np.zeros((3, 4, 2), dtype=np.uint8)  # layers 0, 2 are not MoE (zeros)
+        dense[:, 1] = [[3, 5], [255, 255], [1, 2]]  # token 1: sentinel
+        dense[:, 3] = [[7, 0], [6, 4], [255, 255]]
+        rows = mod.sparse_rows(dense)
+        assert rows.tolist() == [[0, 1, 3, 5], [0, 3, 7, 0], [1, 3, 6, 4], [2, 1, 1, 2]]
+
+    def test_vllm_remote_decode(self):
+        import base64
+        import io
+
+        from megatron.rl.inference.vllm_remote import decode_routed_experts
+
+        def b64(a):
+            buf = io.BytesIO()
+            np.save(buf, a, allow_pickle=False)
+            return base64.b64encode(buf.getvalue()).decode()
+
+        dense = np.zeros((2, 2, 2), dtype=np.uint16)
+        dense[:, 1] = [[4, 9], [65535, 65535]]
+        assert decode_routed_experts(b64(dense)).tolist() == [[0, 1, 4, 9]]
+        sparse = np.array([[5, 1, 2, 3]], dtype=np.int32)
+        assert decode_routed_experts(b64(sparse)).tolist() == [[5, 1, 2, 3]]
+        assert decode_routed_experts(None) is None
+
+    def test_build_replay_targets_packed_positions(self):
+        from megatron.rl import rl_utils
+
+        rows_a = np.array([[0, 1, 3, 4], [2, 1, 5, 6], [1, 3, 0, 2], [9, 1, 1, 1]], np.int32)
+        rows_b = np.array([[1, 1, 7, 8]], np.int32)
+        t = rl_utils.build_replay_targets([(0, 4, rows_a), (4, 3, rows_b), (7, 2, None)], 10)
+        assert sorted(t) == [2, 4]  # engine layers 1, 3 -> Megatron layer numbers 2, 4
+        assert t[2][:, 0].tolist() == [3, -1, 5, -1, -1, 7, -1, -1, -1, -1]  # pos 9 >= len 4 dropped
+        assert t[2][5].tolist() == [7, 8] and t[4][1].tolist() == [0, 2]
+        assert rl_utils.build_replay_targets([(0, 4, None)], 4) is None
+
+    def test_rollout_turn_rows(self):
+        from megatron.rl import rl_utils
+
+        r = _token_rollout(1.0, 4, 4)
+        r.routed_experts = [np.array([[0, 1, 2, 3]], np.int32)]
+        rows = rl_utils.replay_rows_per_turn([(r, 0), (_token_rollout(0.0, 4, 4), 0), (None, -1)])
+        assert rows[0].tolist() == [[0, 1, 2, 3]] and rows[1] is None and rows[2] is None
+
+
+# ============================================================================ segmented generation
+class _ToyTok:
+    """ids: 2 <eos>, 20 <|im_end|>, 30 </think>; any other id i decodes to ' w{i}'."""
+
+    eos_token = "<eos>"
+    eos_token_id = 2
+    bos_token_id = 1
+    special = {2: "<eos>", 20: "<|im_end|>", 30: "</think>"}
+
+    def decode(self, ids, skip_special_tokens=False):
+        return "".join(self.special.get(i, f" w{i}") for i in ids)
+
+    def encode(self, text, add_special_tokens=False):
+        return text.replace("</think>", " x").split()
+
+
+def _remote(script, **kw):
+    """VLLMRemote whose server returns, per request, the next list of token ids of `script`
+    (finish 'stop' if it ends in 20, else 'length')."""
+    from megatron.rl.inference.vllm_remote import VLLMRemote
+
+    r = VLLMRemote(endpoints=["http://x"], tokenizer_path="none", model_name="m", max_total_tokens=None, **kw)
+    r._tokenizer = _ToyTok()
+    r._stop_ids = [2, 20]
+    r._inflight = [0]
+    r._client = object()
+    bodies = []
+
+    async def complete(body):
+        bodies.append(body)
+        ids = script.pop(0)[: body["max_tokens"]]
+        return {"choices": [{"token_ids": ids, "logprobs": {"token_logprobs": [-0.5] * len(ids)},
+                             "finish_reason": "stop" if ids and ids[-1] == 20 else "length"}]}
+
+    r._complete = complete
+    object.__setattr__(r, "render", lambda request: [1, 5, 6])
+    return r, bodies
+
+
+def _req(max_tokens=12, resume=None):
+    from megatron.rl.inference.inference_interface import InferenceRequest, LLMChatMessage
+    from megatron.rl.__init__ import GenericGenerationArgs
+
+    req = InferenceRequest(prompt=[LLMChatMessage(role="user", content="q")],
+                           generation_args=GenericGenerationArgs(max_tokens=max_tokens),
+                           resume_from=resume)
+    return req
+
+
+class TestSegmentedGeneration:
+    def test_segments_concatenate_and_stop(self):
+        r, bodies = _remote([[7, 8, 9], [10, 20]], segment_tokens=3)
+        out = asyncio.run(r.base_generate(_req()))
+        assert out.token_ids == [1, 5, 6, 7, 8, 9, 10, 20, 2]  # eod appended after the stop
+        assert out.finish_reason == "stop" and len(out.logprobs) == 5
+        assert bodies[1]["prompt"] == [1, 5, 6, 7, 8, 9] and bodies[1]["max_tokens"] == 3
+
+    def test_marker_gated_abort(self):
+        r, _ = _remote([[7, 8, 9], [10, 11, 12], [13]], segment_tokens=3, abort_after_tokens=5)
+        out = asyncio.run(r.base_generate(_req()))
+        assert out.finish_reason == "abort" and len(out.token_ids) == 3 + 6  # stopped after segment 2
+        r, _ = _remote([[7, 30, 9], [10, 11, 12], [13, 20]], segment_tokens=3, abort_after_tokens=5)
+        assert asyncio.run(r.base_generate(_req())).finish_reason == "stop"  # marker seen: no abort
+
+    def test_deadline_cut_and_resume_records_policy_epochs(self):
+        r, bodies = _remote([[7, 8], [9, 10], [11, 20]], segment_tokens=2)
+        r.cut_now()
+        cut = asyncio.run(r.base_generate(_req()))
+        assert cut.finish_reason == "deadline" and cut.token_ids == [1, 5, 6, 7, 8]
+        r.reset_cut()
+        r.set_generation_epoch(3)  # new weights before the continuation
+        out = asyncio.run(r.base_generate(_req(resume=cut)))
+        assert out.token_ids == [1, 5, 6, 7, 8, 9, 10, 11, 20, 2] and out.finish_reason == "stop"
+        assert out.policy_epoch == [(0, 0), (2, 3)] and len(out.logprobs) == 6
+        assert bodies[1]["prompt"] == [1, 5, 6, 7, 8]
+
+    def test_merge_routed_segments(self):
+        from megatron.rl.inference.vllm_remote import merge_routed_segments
+
+        seg0 = np.array([[0, 1, 1, 2], [3, 1, 3, 4], [4, 1, 5, 6]], np.int32)  # prompt 0..2 + gen 3, 4
+        seg1 = np.array([[3, 1, 9, 9], [5, 1, 7, 8]], np.int32)  # recomputed 3 (dropped) + new 5
+        merged = merge_routed_segments([(0, seg0), (5, seg1)])
+        assert merged[:, 0].tolist() == [0, 3, 4, 5] and merged[1].tolist() == [3, 1, 3, 4]
+        resumed = merge_routed_segments([seg0, (5, seg1)])
+        assert resumed[:, 0].tolist() == [0, 3, 4, 5]
+
+
+class _DeadlineAgent(RolloutGenerator, GroupedRolloutGenerator):
+    """Every sample of prompt 0 is cut by the deadline on its first attempt and finishes when resumed;
+    rewards alternate 0/1 per sample; other prompts finish with mixed rewards."""
+
+    env_id: str = "dl"
+    supports_resume: bool = True
+
+    def __init__(self, **kw):
+        super().__init__(**kw)
+        self._next = 0
+
+    async def get_rollout_response(self, request, inference_request):  # pragma: no cover
+        raise NotImplementedError
+
+    async def get_reward_rollouts(self, request):  # pragma: no cover
+        raise NotImplementedError
+
+    async def prepare_group_rollout(self, request):
+        idx = self._next
+        self._next += 1
+        counter = itertools.count()
+
+        async def run_episode(resume=None):
+            await asyncio.sleep(0)
+            i = next(counter) if resume is None else resume.i
+            finish = "deadline" if (idx == 0 and resume is None) else "stop"
+            return SimpleNamespace(responses=[SimpleNamespace(finish_reason=finish, i=i)])
+
+        async def build_rollout(ep):
+            i = ep.responses[-1].i
+            return Rollout(trajectory=[f"p{idx}s{i}"], reward=float(i % 2), env_id="dl",
+                           policy_epoch=[[(0, 0)]], kv_cache_epoch=[[(0, 0)]], num_evictions=[0])
+
+        return GroupRolloutParams(run_episode=run_episode, build_rollout=build_rollout)
+
+
+class TestDeadline:
+    def test_cut_samples_carried_and_resumed(self):
+        agent = _DeadlineAgent()
+        cfg = AdaptiveSamplingConfig(deadline_frac=1.0, deadline_carry=True)
+        (g0,) = _collect(agent, _request(1, cfg))
+        assert g0.ngu_outcome == "deadline" and len(g0) == 0
+        assert agent.adaptive_stats["deadline_cut"] == K and len(agent._ngu_pending) == 1
+        (g1,) = _collect(agent, _request(1, cfg))
+        assert agent.adaptive_stats["deadline_resumed"] == K
+        assert g1.ngu_outcome == "accept" and _ids(g1) == [f"p0s{i}" for i in range(K)]
+
+    def test_cut_samples_masked_without_carry(self):
+        agent = _DeadlineAgent()
+        (g,) = _collect(agent, _request(1, AdaptiveSamplingConfig(deadline_frac=1.0)))
+        assert len(g) == 0 and agent.adaptive_stats["deadline_cut"] == K and not agent._ngu_pending
+
+
+# ============================================================================ RLTL;DR
+from megatron.rl.agent.adaptive_sampling import parse_insight  # noqa: E402
+from megatron.rl.advantages import positive_ratio_filter  # noqa: E402
+
+
+def test_parse_insight():
+    j = '{"summary": "s", "feedback": "f", "wrong_step_id": "2", "corrected_step": "", "hint": "Check the  sign."}'
+    assert parse_insight("<think>{\"hint\": \"no\"}</think>\n" + j) == "Check the sign."
+    assert parse_insight('blah "hint": "Use integers." trailing') == "Use integers."
+    assert parse_insight("no json") is None
+
+
+def test_positive_ratio_filter():
+    advs = [np.array([1.0, -0.5, -0.5, -0.5]), np.array([0.0, -1.0, -1.0, 2.0])]
+    out = positive_ratio_filter(advs, 0.5, seed=0)
+    flat = np.concatenate(out)
+    assert (flat > 0).sum() == 2 and (flat < 0).sum() == 2  # 5 negatives -> 2 kept
+    assert positive_ratio_filter(advs, 0.0)[0] is advs[0]
+
+
+class _HintIface(ReturnsRaw):
+    """Fake interface: the insight call returns a JSON hint naming the attempt; SFT sample builder."""
+
+    insight_calls: int = 0
+
+    async def agenerate(self, request):
+        self.insight_calls += 1
+        assert request.max_new_tokens == 64 and "Attempt FAILED: wrong answer" in request.prompt[0].content
+        return SimpleNamespace(response=SimpleNamespace(
+            content='<think>x</think>{"hint": "insight %d"}' % self.insight_calls))
+
+    def insight_sft_sample(self, task_messages, insights):
+        ids = [1, 7, 7] + [9] * len(insights) + [2]
+        return ids, [False, False, False] + [True] * len(insights) + [False]
+
+
+class _TldrAgent(RolloutGenerator, GroupedRolloutGenerator):
+    """Attempts fail until 2 hints are in context, then succeed."""
+
+    env_id: str = "tldr"
+    supports_resume: bool = True
+
+    def __init__(self, **kw):
+        super().__init__(**kw)
+        self.seen_hints = []
+
+    async def get_rollout_response(self, request, inference_request):  # pragma: no cover
+        raise NotImplementedError
+
+    async def get_reward_rollouts(self, request):  # pragma: no cover
+        raise NotImplementedError
+
+    async def prepare_group_rollout(self, request):
+        async def run_episode(hints=None):
+            self.seen_hints.append(list(hints or []))
+            ok = len(hints or []) >= 2
+            return SimpleNamespace(responses=[SimpleNamespace(
+                response=SimpleNamespace(content="attempt"), finish_reason="stop")],
+                conversation=[SimpleNamespace(role="user", content="task"), "reply"], ok=ok)
+
+        async def build_rollout(ep):
+            r = _token_rollout(1.0 if ep.ok else 0.0, 3, 2, env_id="tldr")
+            r.verifier_info = {"feedback": "wrong answer"}
+            return r
+
+        return GroupRolloutParams(run_episode=run_episode, build_rollout=build_rollout)
+
+
+class TestRLTLDR:
+    def test_sequential_attempts_insights_and_sft_sample(self):
+        agent, iface = _TldrAgent(), _HintIface()
+        request = GroupedRolloutRequest(
+            num_groups=1, rollouts_per_group=K, inference_interface=iface,
+            adaptive=AdaptiveSamplingConfig(tldr=True, tldr_insight_tokens=64, tldr_sft_weight=0.5))
+        (g,) = asyncio.run(_drain(agent, request))
+        # attempts 1, 2 fail (insights 1, 2), attempt 3 sees both and solves; success rate 1/3
+        # <= 0.5 -> attempt 4 still sees them
+        assert agent.seen_hints == [[], ["insight 1"], ["insight 1", "insight 2"],
+                                    ["insight 1", "insight 2"]]
+        attempts = [r for r in g.rollouts if not getattr(r, "sft_weight", 0)]
+        sft = [r for r in g.rollouts if getattr(r, "sft_weight", 0)]
+        assert [r.reward for r in attempts] == [0.0, 0.0, 1.0, 1.0] and len(sft) == 1
+        assert sft[0].sft_weight == 0.5 and sum(sft[0].generation_mask[0]) == 2
+        assert sft[0].tldr_insights == ["insight 1", "insight 2"]
+        assert agent.adaptive_stats["tldr_insights"] == 2 and agent.adaptive_stats["tldr_conditioned"] == 3
+
+    def test_sft_rollouts_split_and_token_weights(self):
+        from megatron.rl import rl_utils
+
+        sft = _token_rollout(0.0, 3, 2)
+        sft.sft_weight = 0.5
+        groups = [RolloutGroup(rollouts=[_token_rollout(1.0, 3, 2), _token_rollout(0.0, 3, 2), sft])]
+        out, sfts = rl_utils.split_sft_rollouts(groups)
+        assert len(out[0]) == 2 and sfts == [sft]
+        rl_utils.get_rl_runtime_state().sft_weights = [0.0, 0.5]
+        ctx = SimpleNamespace(packing_info=SimpleNamespace(
+            seq_starts=[[0, 5]], bin_seq_indices=[[0, 1]], seq_lengths=[5, 4]))
+        mask = torch.ones(1, 9)
+        w = rl_utils.sft_token_weights(0, ctx, mask)
+        assert w[0].tolist() == [0, 0, 0, 0, 0, 0.5, 0.5, 0.5, 0]
+        rl_utils.get_rl_runtime_state().sft_weights = None
+
+
+async def _drain(agent, request):
+    return [g async for g in agent.get_grouped_rollouts(request)]

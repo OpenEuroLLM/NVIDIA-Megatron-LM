@@ -1,5 +1,7 @@
 # Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
+from typing import Any
+
 from pydantic import BaseModel
 
 from ..__init__ import Request
@@ -13,6 +15,10 @@ class LLMChatMessage(BaseModel):
 class InferenceRequest(Request):
     prompt: list[LLMChatMessage]
     tools: list[dict] | None = None
+    # continue a completion cut by the collection deadline (an InferenceResponse; vllm_remote)
+    resume_from: Any = None
+    # a hard cap on new tokens below the trainer's budget (side generations, e.g. RLTL;DR insights)
+    max_new_tokens: int | None = None
 
 
 class InferenceResponse(BaseModel):
@@ -27,3 +33,6 @@ class InferenceResponse(BaseModel):
     policy_epoch: list[tuple[int, int]]
     kv_cache_epoch: list[tuple[int, int]]
     num_evictions: int
+    # routing replay: int32 rows (position, layer, expert_0..k-1) of the engine's recorded MoE
+    # choices for token_ids (vllm_remote; None when the engine returns none)
+    routed_experts: Any = None

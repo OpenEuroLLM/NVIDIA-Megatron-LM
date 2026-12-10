@@ -3,7 +3,7 @@
 import asyncio
 import time
 from abc import ABC, abstractmethod
-from typing import AsyncIterator, Awaitable, Callable, Generic, NamedTuple, TypeVar
+from typing import Any, AsyncIterator, Awaitable, Callable, Generic, NamedTuple, TypeVar
 
 import numpy as np
 from pydantic import BaseModel
@@ -75,6 +75,9 @@ class TokenRollout(AgentBaseModel):
     policy_epoch: list[list[tuple[int, int]]]
     kv_cache_epoch: list[list[tuple[int, int]]]
     num_evictions: list[int]
+    # per turn: the inference engine's recorded MoE choices for trajectory[turn] (int32 rows
+    # (position, layer, experts...)) or None -- Megatron-RL's routing replay forces them
+    routed_experts: list[Any] | None = None
 
 
 Rollouts = list[TokenRollout | Rollout]

@@ -14,6 +14,7 @@ from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Dict, Iterator, List, Optional
 
 import numpy as np
@@ -306,6 +307,9 @@ class RolloutStats:
     length_bonus: None | list[list[float]] = None
     group_meta: None | list[dict] = None
     is_truncated_fraction: None | float = None
+    replay_stats: None | dict = None
+    num_sft_samples: int = 0
+    mean_abs_logprob_diff: None | float = None
 
 
 @dataclass
@@ -314,6 +318,8 @@ class GroupAlgoConfig:
 
     advantage_mode: str = "group_mean"
     std_norm: bool = True
+    positive_ratio: float = 0.0
+    seed: int = 0
     shaping: LengthShapingConfig = field(default_factory=LengthShapingConfig)
     shaping_by_env: dict = field(default_factory=dict)
 
@@ -352,6 +358,8 @@ def get_group_algo_config(args) -> GroupAlgoConfig:
     return GroupAlgoConfig(
         advantage_mode=g('grpo_advantage_mode', 'group_mean'),
         std_norm=bool(g('grpo_adv_std_norm', True)),
+        positive_ratio=g('grpo_positive_ratio_filter', 0.0) or 0.0,
+        seed=(g('seed', 0) or 0) + int(g('curr_iteration', 0) or 0),
         shaping=shaping,
         shaping_by_env=by_env,
     )
@@ -369,6 +377,13 @@ def get_adaptive_sampling_config(args) -> AdaptiveSamplingConfig | None:
         ngu_staleness=g('grpo_ngu_staleness', 1),
         max_draws_per_group=g('grpo_dynamic_sampling_max_draws', 4),
         seed=g('seed', 0) or 0,
+        deadline_frac=g('rl_collection_deadline_frac', 0.0) or 0.0,
+        deadline_carry=bool(g('rl_deadline_carry', False)),
+        deadline_max_staleness=g('rl_deadline_max_staleness', 1),
+        tldr=bool(g('rl_tldr', False)),
+        tldr_success_cap=g('rl_tldr_success_cap', 0.5),
+        tldr_insight_tokens=g('rl_tldr_insight_tokens', 4096),
+        tldr_sft_weight=g('rl_tldr_sft_weight', 0.5),
     )
     return cfg if cfg.enabled else None
 
@@ -540,6 +555,8 @@ def update_inference_logprobs_group_stats(
         group_stats.min_inf_train_prob_abs_diff = abs_diffs.min().item()
         group_stats.max_inf_train_prob_abs_diff = abs_diffs.max().item()
         group_stats.mean_inf_train_prob_abs_diff = (abs_diffs.sum() / n_elems).item()
+        group_stats.mean_abs_logprob_diff = (
+            (old_logprobs - inference_logprobs).abs()[mask].sum() / n_elems).item()
 
         # pi_old / pi_inference is the (fixed) IS weight of the update: share clipped by
         # --rl-importance-sampling-truncation-coef
@@ -658,6 +675,10 @@ def get_inference_interface(args, loop, model):
                 max_concurrency=args.rl_vllm_max_concurrency,
                 request_timeout=args.rl_vllm_request_timeout,
                 max_total_tokens=args.seq_length,
+                segment_tokens=getattr(args, 'rl_generation_segment_tokens', 0) or 0,
+                abort_after_tokens=getattr(args, 'rl_abort_after_tokens', 0) or 0,
+                abort_trailing_tokens=getattr(args, 'rl_abort_trailing_tokens', 0) or 0,
+                abort_markers=list(getattr(args, 'rl_abort_markers', None) or ["</think>", "\\boxed"]),
             )
         )
     if _INFERENCE_INTERFACE is None:
@@ -815,7 +836,8 @@ def get_environment_rollouts(
             + f'{Path(args.langrl_env_config).stem}.json',
             'w',
         ) as f:
-            json.dump([[r.model_dump() for r in group] for group in rollouts], f)
+            json.dump([[r.model_dump(exclude={'routed_experts'}) for r in group]
+                       for group in rollouts], f)
 
     return rollouts
 
@@ -987,6 +1009,94 @@ def calculate_grpo_advantages(rewards: list[list[float]], num_turns: list[list[i
     return ((rewards - reward_means) / (1e-4 + reward_stds)).tolist()
 
 
+def replay_rows_per_turn(rollout_turns) -> list:
+    """Routing-replay rows (int32 [n, 2 + k]: position, layer, experts) per trainable turn, in
+    the order of ``rollout_turns`` (None for PAD units / turns without data)."""
+    out = []
+    for rollout, turn_idx in rollout_turns:
+        rows = getattr(rollout, 'routed_experts', None) if rollout is not None else None
+        out.append(rows[turn_idx] if rows is not None and turn_idx < len(rows) else None)
+    return out
+
+
+def build_replay_targets(segments, num_tokens: int, layer_offset: int = 1,
+                         device=None) -> dict | None:
+    """Forced expert ids per Megatron layer_number for one packed bin / row.
+
+    ``segments``: (start in the bin, sequence length, rows) per sequence, rows as from
+    ``replay_rows_per_turn``; an engine layer index l maps to layer_number ``l + layer_offset``
+    (the HF export keeps one layer per hybrid-pattern symbol, Megatron counts them from 1).
+    Returns ``{layer_number: LongTensor[num_tokens, k]}`` with -1 where nothing is forced."""
+    per_layer = {}
+    for start, length, rows in segments:
+        if rows is None or len(rows) == 0:
+            continue
+        rows = np.asarray(rows)
+        rows = rows[rows[:, 0] < length]
+        for layer in np.unique(rows[:, 1]):
+            sel = rows[rows[:, 1] == layer]
+            t = per_layer.get(int(layer))
+            if t is None:
+                t = per_layer[int(layer)] = np.full((num_tokens, sel.shape[1] - 2), -1, np.int64)
+            t[start + sel[:, 0]] = sel[:, 2:]
+    if not per_layer:
+        return None
+    return {l + layer_offset: torch.from_numpy(t).to(device) for l, t in per_layer.items()}
+
+
+def set_routing_replay_for_bin(bin_idx: int, packing_context) -> None:
+    """Before a packed bin's forward pass: force the rollout engine's choices (rl_routing_replay)."""
+    from megatron.core.transformer.moe import rl_routing_replay
+
+    args = get_args()
+    rows = getattr(get_rl_runtime_state(), 'replay_rows', None)
+    if getattr(args, 'rl_routing_replay', 'off') == 'off' or rows is None:
+        rl_routing_replay.clear()
+        return
+    info = packing_context.packing_info
+    segs = [
+        (int(start), int(info.seq_lengths[i]), rows[i] if i < len(rows) else None)
+        for start, i in zip(info.seq_starts[bin_idx], info.bin_seq_indices[bin_idx])
+    ]
+    targets = build_replay_targets(
+        segs, packing_context.packed_trajs.shape[1], args.rl_routing_replay_layer_offset,
+        device=torch.cuda.current_device() if torch.cuda.is_available() else None,
+    )
+    rl_routing_replay.set_targets(targets, tau=args.rl_routing_replay_tau)
+
+
+def split_sft_rollouts(rollouts) -> tuple[list, list]:
+    """Groups without their SFT-only rollouts (``sft_weight``, RLTL;DR insight samples) and the
+    list of those rollouts."""
+    out, sft = [], []
+    for group in rollouts:
+        keep = [r for r in group if not getattr(r, 'sft_weight', 0)]
+        sft += [r for r in group if getattr(r, 'sft_weight', 0)]
+        if len(keep) == len(group):
+            out.append(group)
+        elif keep:
+            out.append(group.model_copy(update={'rollouts': keep})
+                       if isinstance(group, RolloutGroup) else keep)
+    return out, sft
+
+
+def sft_token_weights(bin_idx: int, packing_context, loss_mask: torch.Tensor):
+    """Per-token SFT weights of a packed bin (RLTL;DR insight samples), None if it has none.
+    ``loss_mask``: the bin's [1, bin - 1] mask in the logprob frame."""
+    weights = getattr(get_rl_runtime_state(), 'sft_weights', None)
+    if not weights:
+        return None
+    info = packing_context.packing_info
+    w = torch.zeros_like(loss_mask, dtype=torch.float32)
+    any_sft = False
+    for start, i in zip(info.seq_starts[bin_idx], info.bin_seq_indices[bin_idx]):
+        if i < len(weights) and weights[i] > 0:
+            end = min(int(start) + int(info.seq_lengths[i]) - 1, w.shape[1])
+            w[0, int(start):end] = weights[i]
+            any_sft = True
+    return (w * loss_mask.float()) if any_sft else None
+
+
 def drop_infra_error_rollouts(rollouts: GroupedRollouts) -> tuple[list, int]:
     """Remove rollouts flagged ``infra_error`` (e.g. a lost sandbox server) from their groups
     instead of training on their meaningless 0 reward; groups left empty disappear."""
@@ -994,6 +1104,8 @@ def drop_infra_error_rollouts(rollouts: GroupedRollouts) -> tuple[list, int]:
     for group in rollouts:
         keep = [r for r in group if not getattr(r, 'infra_error', None)]
         dropped += len(group) - len(keep)
+        if not keep:  # e.g. a slot that only carried deadline-cut completions forward
+            continue
         if len(keep) == len(group):
             out.append(group)
         elif keep:
@@ -1166,6 +1278,8 @@ def compute_group_stats(
             extras=[(m['ngu_baseline_sum'] or 0.0, m['ngu_baseline_count'] or 0)
                     for m in group_meta],
             zero_mask=zero_mask,
+            positive_ratio=algo.positive_ratio,
+            seed=algo.seed,
         ),
         min_piold_to_inf_prob=None,
         max_piold_to_inf_prob=None,
@@ -1357,7 +1471,9 @@ def adaptive_sampling_metrics(stats_by_env: dict[str, dict]) -> dict:
         finished = st['accepted'] + st['easy'] + st['given_up'] + st['fallback'] + st['pending_dropped']
         for key in ('prompts_drawn', 'prompts_resumed', 'rounds', 'samples', 'easy', 'given_up',
                     'carried', 'pending_dropped', 'accepted', 'accepted_first_round',
-                    'fallback', 'evicted', 'slots', 'infra_errors'):
+                    'fallback', 'evicted', 'slots', 'infra_errors', 'deadline_cut',
+                    'deadline_resumed', 'deadline_dropped', 'tldr_conditioned', 'tldr_solved',
+                    'tldr_insights', 'tldr_insight_failures', 'tldr_sft_samples'):
             total[key] += st[key]
         total['finished'] += finished
         samples_per_prompt.extend(st['samples_per_prompt'])
@@ -1381,6 +1497,14 @@ def adaptive_sampling_metrics(stats_by_env: dict[str, dict]) -> dict:
         'ngu_fallback_groups': total['fallback'],
         'ngu_evicted_samples': total['evicted'],
         'infra_error_samples': total['infra_errors'],
+        'deadline_cut_samples': total['deadline_cut'],
+        'deadline_resumed_samples': total['deadline_resumed'],
+        'deadline_dropped_samples': total['deadline_dropped'],
+        'tldr_conditioned_attempts': total['tldr_conditioned'],
+        'tldr_solved_attempts': total['tldr_solved'],
+        'tldr_insights': total['tldr_insights'],
+        'tldr_insight_failures': total['tldr_insight_failures'],
+        'tldr_sft_samples': total['tldr_sft_samples'],
     })
     if samples_per_prompt:
         metrics['ngu_mean_samples_per_prompt'] = float(np.mean(samples_per_prompt))
@@ -1403,6 +1527,21 @@ def group_algo_metrics(group_stats: RolloutStats) -> dict:
     m = {}
     if group_stats.is_truncated_fraction is not None:
         m['is_weight_truncated_fraction'] = group_stats.is_truncated_fraction
+    for key in ('mean_abs_logprob_diff', 'mean_inf_train_prob_abs_diff', 'max_inf_train_prob_abs_diff'):
+        if getattr(group_stats, key, None) is not None:
+            m[key] = getattr(group_stats, key)
+    rs = group_stats.replay_stats
+    if rs and rs.get('routed'):
+        m['replay_forced_fraction'] = rs.get('forced', 0.0) / rs['routed']
+        forced = max(rs.get('forced', 0.0), 1.0)
+        m['replay_flip_rate'] = rs.get('flips', 0.0) / forced
+        m['replay_flip_above_tau_rate'] = rs.get('flips_above_tau', 0.0) / forced
+        for k in ('flip_margin_p50', 'flip_margin_p99', 'flip_margin_max'):
+            if k in rs:
+                m[f'replay_{k}'] = rs[k]
+    for k, v in (rs or {}).items():
+        if k.startswith('noreplay_'):
+            m[k] = v
     sizes = [len(g) for g in group_stats.rewards]
     m['mean_group_size'] = float(np.mean(sizes))
     m['max_group_size'] = int(max(sizes))
@@ -1722,7 +1861,7 @@ def prepare_trajectories(
             if isinstance(rollout, TokenRollout)
             else tokenizer.tokenize(rollout.trajectory)[turn_idx]
         )
-        inf_logprobs = rollout.logprobs[turn_idx]
+        inf_logprobs = rollout.logprobs[turn_idx] if rollout.logprobs is not None else None
         generation_mask = (
             copy.deepcopy(rollout.generation_mask[turn_idx])
             if isinstance(rollout, TokenRollout)
@@ -1790,6 +1929,7 @@ def logprobs_forward_step(data_iterator, model, is_correction, packing_context=N
     if packing_context is not None:
         # When using sequence packing, the data iterator returns a tuple with a single element, the bin index.
         bin_tensor = next(data_iterator)[0]
+        set_routing_replay_for_bin(bin_tensor.item(), packing_context)
         #TODO(jalbericiola): change for named tuple
         (b_trajs, _, _, _, b_posids, _, _, _, _, _, b_packed_seq_params) = (
             load_packed_data_by_index(bin_tensor.item(), packing_context, is_correction)
@@ -1902,12 +2042,17 @@ def prepare_data_for_update(
         if num_infra:
             log_single_rank(logger, logging.WARNING,
                             f"dropped {num_infra} rollout(s) with infrastructure errors")
+        # RLTL;DR internalization samples (sft_weight): no GRPO group, advantage 0, SFT loss
+        rollouts, sft_rollouts = split_sft_rollouts(rollouts)
         with nvtx_range("rl/compute-group-stats", time=True):
             group_stats = compute_group_stats(
                 rollouts, tokenizer, args.seq_length, algo=get_group_algo_config(args)
             )
+            group_stats.num_sft_samples = len(sft_rollouts)
+            all_advantages = list(group_stats.advantages) + [
+                0.0 for r in sft_rollouts for _ in r.trajectory]
             # TODO(vitalyk): why do we need global_advantages here? go inside packing
-            advantages = global_advantages = torch.tensor(group_stats.advantages, dtype=dtype).cuda()
+            advantages = global_advantages = torch.tensor(all_advantages, dtype=dtype).cuda()
 
         # Now split the rollouts across the data parallel ranks for training
         # This needs to be done at this point because we are about to calculate logprobs
@@ -1923,7 +2068,7 @@ def prepare_data_for_update(
         # Let's expand rollouts getting rid of the groups.
         # We need this to correctly split the rollouts across dp groups.
         # And we do not actually need them grouped in anything below anyways.
-        rollouts = [r for g in rollouts for r in g]
+        rollouts = [r for g in rollouts for r in g] + sft_rollouts
 
         # We might sample more than we consume in one step.
         samples_ratio_per_step = args.global_batch_size / (args.grpo_prompts_per_step * args.grpo_group_size)
@@ -1970,6 +2115,20 @@ def prepare_data_for_update(
                 [advantages, torch.zeros(pad_n, dtype=advantages.dtype, device=advantages.device)]
             )
         total_turns_sampled = len(rollout_turns)
+        # routing replay: rows per global turn (the packed bins index the gathered, global order)
+        runtime_state.replay_rows = (
+            replay_rows_per_turn(rollout_turns)
+            if getattr(args, 'rl_routing_replay', 'off') != 'off' else None
+        )
+        runtime_state.sft_weights = [
+            float(getattr(r, 'sft_weight', 0.0) or 0.0) if r is not None else 0.0
+            for r, _ in rollout_turns
+        ]
+        if sft_rollouts and not sequence_packing:
+            raise RuntimeError("RLTL;DR SFT samples need --rl-use-sequence-packing")
+        from megatron.core.transformer.moe import rl_routing_replay
+        rl_routing_replay.clear()
+        rl_routing_replay.pop_stats()
 
         has_inference_logprobs = any(isinstance(rollout, TokenRollout) for rollout, _ in rollout_turns)
 
@@ -2070,6 +2229,7 @@ def prepare_data_for_update(
                     pp_group=pp_group,
                     is_correction=args.rl_inference_logprobs_is_correction,
                 )
+                group_stats.replay_stats = rl_routing_replay.pop_stats() or None
 
             if ref_state_dict is None:
                 # no KL term (--grpo-kl-beta 0): no reference weights are kept, the KL is exactly 0
@@ -2131,6 +2291,35 @@ def prepare_data_for_update(
                         group_stats=group_stats,
                         filled_mask=packed_inference_filled_mask,
                     )
+                    if getattr(args, 'rl_routing_replay_compare', False) and \
+                            runtime_state.replay_rows is not None:
+                        # diagnostic: the same pi_old forward without replay vs the engine's logprobs
+                        rows, runtime_state.replay_rows = runtime_state.replay_rows, None
+                        try:
+                            with torch.no_grad():
+                                plain = compute_logprobs_batch(
+                                    model=model, data_loader=data_loader,
+                                    forward_backward_func=forward_backward_func,
+                                    packing_context=packing_context,
+                                    trajs_batch_size=len(compute_trajs), seq_length=args.seq_length,
+                                    logprobs_batch_size=logprobs_batch_size,
+                                    decoder_seq_length=args.decoder_seq_length, dtype=dtype,
+                                    pp_group=pp_group,
+                                    is_correction=args.rl_inference_logprobs_is_correction,
+                                )
+                        finally:
+                            runtime_state.replay_rows = rows
+                        ref = SimpleNamespace()
+                        compute_packed_inference_logprobs_stats(
+                            old_logprobs=plain, packed_inference_logprobs=packed_inference_logprobs,
+                            packed_loss_mask=packing_context.packed_loss_mask, group_stats=ref,
+                            filled_mask=packed_inference_filled_mask,
+                        )
+                        group_stats.replay_stats = dict(group_stats.replay_stats or {})
+                        for key in ('mean_abs_logprob_diff', 'mean_inf_train_prob_abs_diff',
+                                    'max_inf_train_prob_abs_diff'):
+                            if getattr(ref, key, None) is not None:
+                                group_stats.replay_stats[f'noreplay_{key}'] = getattr(ref, key)
 
 
                     # Store packed inference logprobs in packing context

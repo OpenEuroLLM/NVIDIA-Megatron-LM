@@ -31,6 +31,20 @@ from .api import (
 from .pass_at_evaluation_agent import PassAtEvaluationAgent
 
 
+HINT_HEADER = "==> A previous Attempt {} on this same task FAILED the verifier. <==\nHint on what went wrong: "
+
+
+def hint_message(attempt: int, hint: str) -> str:
+    """The user message that carries an RLTL;DR insight (arXiv 2609.37633, Fig. 1)."""
+    return HINT_HEADER.format(attempt) + hint
+
+
+def routed_experts_of(responses) -> list | None:
+    """Per-turn routing-replay rows of an episode's responses (None if the engine sent none)."""
+    rows = [getattr(r, 'routed_experts', None) for r in responses]
+    return rows if any(x is not None for x in rows) else None
+
+
 class RewardOnlyEvaluationResponse(EvaluationResponse[RewardEvaluationResult]):
     type_name: str = 'RewardOnlyEvaluationResponse'
 
@@ -43,6 +57,12 @@ class RewardOnlyAgent(RolloutGenerator, GroupedRolloutGenerator, PassAtEvaluatio
 
     env_id: str | None = None
     max_turns: int = 1
+
+    @property
+    def supports_resume(self) -> bool:
+        """Deadline-cut completions can be continued (single turn, the default episode)."""
+        return (self.max_turns == 1
+                and type(self).prepare_group_rollout is RewardOnlyAgent.prepare_group_rollout)
 
     def get_dataset(self, validation: bool = False):
         """Return validation or train dataset."""
@@ -131,6 +151,8 @@ class RewardOnlyAgent(RolloutGenerator, GroupedRolloutGenerator, PassAtEvaluatio
         *,
         prompt: str | list[LLMChatMessage],
         golden: Any,
+        resume: InferenceResponse | None = None,
+        hints: list[str] | None = None,
     ) -> EpisodeResult:
         """Run one (possibly multi-turn) episode over the group's prompt.
 
@@ -140,7 +162,12 @@ class RewardOnlyAgent(RolloutGenerator, GroupedRolloutGenerator, PassAtEvaluatio
         on continue, the reply and observation are appended.
 
         Runs inside the infer stage, holding one submission slot for the whole episode.
+        ``resume``: a single-turn completion cut by the collection deadline, continued here.
+        ``hints``: RLTL;DR insights from earlier failed attempts, added as user messages after
+        the task (``hint_message``).
         """
+        if resume is not None and self.max_turns != 1:
+            raise ValueError("only single-turn episodes can be resumed")
         conversation = prompt
         responses: list[InferenceResponse] = []
 
@@ -151,6 +178,12 @@ class RewardOnlyAgent(RolloutGenerator, GroupedRolloutGenerator, PassAtEvaluatio
             # Adopt the request's prompt as the conversation: turn 0 may start from a bare
             # string, which prepare_request normalizes into a single user message.
             conversation = list(turn_request.prompt)
+            if hints and turn_idx == 0:
+                conversation += [LLMChatMessage(role="user", content=hint_message(i + 1, h))
+                                 for i, h in enumerate(hints)]
+                turn_request.prompt = conversation
+            if resume is not None:
+                turn_request.resume_from = resume
 
             response = await self.get_rollout_response(request, turn_request)
             responses.append(response)
@@ -205,6 +238,7 @@ class RewardOnlyAgent(RolloutGenerator, GroupedRolloutGenerator, PassAtEvaluatio
                 policy_epoch=[r.policy_epoch for r in responses],
                 kv_cache_epoch=[r.kv_cache_epoch for r in responses],
                 num_evictions=[r.num_evictions for r in responses],
+                routed_experts=routed_experts_of(responses),
             )
         else:
             return Rollout(

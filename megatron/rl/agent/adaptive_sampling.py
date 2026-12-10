@@ -66,10 +66,25 @@ class AdaptiveSamplingConfig(BaseModel):
     max_pending: int | None = None
     seed: int = 0
     reward_tol: float = 1e-6
+    # async-lite deadline (CoPRIS-style): once this fraction of the collection's groups is done,
+    # in-flight completions stop at their next segment boundary (vllm_remote segment_tokens);
+    # the cut ones are masked (dropped from their group) or, with deadline_carry, continued next
+    # collection (at most deadline_max_staleness collections later). 0 = no deadline.
+    deadline_frac: float = 0.0
+    deadline_carry: bool = False
+    deadline_max_staleness: int = 1
+    # RLTL;DR (arXiv 2609.37633): K sequential attempts per task; after a failed attempt the
+    # policy writes a one-sentence insight from the verifier feedback; later attempts see all
+    # insights while the task's running success rate is <= tldr_success_cap; one SFT sample
+    # (task -> insights) per group, weighted tldr_sft_weight in the loss.
+    tldr: bool = False
+    tldr_success_cap: float = 0.5
+    tldr_insight_tokens: int = 4096
+    tldr_sft_weight: float = 0.5
 
     @property
     def enabled(self) -> bool:
-        return self.filter_same_reward or self.ngu_p > 0
+        return self.filter_same_reward or self.ngu_p > 0 or self.deadline_frac > 0 or self.tldr
 
     def max_samples(self, k: int) -> int:
         return self.ngu_max_samples if self.ngu_max_samples else 8 * k
@@ -125,6 +140,10 @@ class PromptState:
     rounds: int = 0
     num_evicted: int = 0
     carried_at: int = -1
+    # a round interrupted by the deadline: its finished rollouts and the cut episodes to resume
+    round_done: list = field(default_factory=list)
+    round_cut: list = field(default_factory=list)  # (episode, collection it was cut in)
+    resumed_round: list | None = None  # the completed interrupted round, classified next
 
     def evict_stale(self, collection: int, staleness: int) -> None:
         keep = []
@@ -154,6 +173,14 @@ def new_adaptive_stats() -> dict:
         "fallback": 0,
         "evicted": 0,
         "infra_errors": 0,
+        "deadline_cut": 0,
+        "deadline_resumed": 0,
+        "deadline_dropped": 0,
+        "tldr_conditioned": 0,
+        "tldr_solved": 0,
+        "tldr_insights": 0,
+        "tldr_insight_failures": 0,
+        "tldr_sft_samples": 0,
         # rounds (counted over the prompt's whole chain) at which accepted prompts were solved
         "accept_rounds": [],
         # samples used by every finished prompt (accepted, easy, given up, fallback)
@@ -183,13 +210,28 @@ def _emit(state: PromptState, collection: int, outcome: str, rollouts=None, **ex
     )
 
 
-async def _run_round(state: PromptState, k: int, sem: asyncio.Semaphore) -> list:
-    async def one():
-        async with sem:
-            episode = await state.params.run_episode()
-        return await state.params.build_rollout(episode)
+def _was_cut(episode) -> bool:
+    responses = getattr(episode, "responses", None)
+    return bool(responses) and getattr(responses[-1], "finish_reason", None) == "deadline"
 
-    return list(await asyncio.gather(*[one() for _ in range(k)]))
+
+async def _run_round(state: PromptState, k: int, sem: asyncio.Semaphore,
+                     resume: list | None = None) -> tuple[list, list]:
+    """(finished rollouts, cut episodes): k fresh samples, or the given cut episodes resumed."""
+
+    async def one(prev=None):
+        async with sem:
+            if prev is None:
+                episode = await state.params.run_episode()
+            else:
+                episode = await state.params.run_episode(resume=prev.responses[-1])
+        if _was_cut(episode):
+            return None, episode
+        return await state.params.build_rollout(episode), None
+
+    jobs = [one(ep) for ep in resume] if resume is not None else [one() for _ in range(k)]
+    out = await asyncio.gather(*jobs)
+    return [r for r, _ in out if r is not None], [e for _, e in out if e is not None]
 
 
 async def _fill_slot(agent, request, cfg: AdaptiveSamplingConfig, collection: int, slot: int,
@@ -206,17 +248,47 @@ async def _fill_slot(agent, request, cfg: AdaptiveSamplingConfig, collection: in
             state = pending.popleft()
             state.evict_stale(collection, cfg.ngu_staleness)
             stats["prompts_resumed"] += 1
+            if state.round_cut:
+                # finish the round the deadline interrupted: continue its cut completions
+                fresh = [ep for ep, born in state.round_cut
+                         if collection - born <= cfg.deadline_max_staleness]
+                stats["deadline_dropped"] += len(state.round_cut) - len(fresh)
+                stats["deadline_resumed"] += len(fresh)
+                state.round_cut = []
+                done, cut = await _run_round(state, k, sem, resume=fresh) if fresh else ([], [])
+                stats["deadline_cut"] += len(cut)  # cut again: masked
+                state.round_done, pending_round = [], state.round_done + done
+                state.resumed_round = pending_round
         else:
             state = PromptState(params=await agent.prepare_group_rollout(request),
                                 first_collection=collection)
             stats["prompts_drawn"] += 1
         rounds_here = 0
         while True:
-            round_rollouts = await _run_round(state, k, sem)
+            resumed_round = state.resumed_round
+            if resumed_round is not None:
+                state.resumed_round = None
+                round_rollouts, cut = resumed_round, []
+            else:
+                round_rollouts, cut = await _run_round(state, k, sem)
+                stats["samples"] += k
             rounds_here += 1
             state.rounds += 1
             stats["rounds"] += 1
-            stats["samples"] += k
+            if cut:
+                stats["deadline_cut"] += len(cut)
+                if cfg.deadline_carry and getattr(agent, "supports_resume", False):
+                    # CoPRIS-style: the round continues next collection; this slot emits nothing
+                    state.round_done = list(round_rollouts)
+                    state.round_cut = [(ep, collection) for ep in cut]
+                    state.rounds -= 1
+                    state.carried_at = collection
+                    pending.append(state)
+                    stats["carried"] += 1
+                    return _emit(state, collection, "deadline", rollouts=[])
+                # otherwise the cut completions are masked: dropped from the group
+                if not round_rollouts:  # past the deadline: stop drawing, emit nothing
+                    return _emit(state, collection, "deadline", rollouts=[])
             valid = [r for r in round_rollouts if not is_infra_error(r)]
             stats["infra_errors"] += len(round_rollouts) - len(valid)
             if not valid:  # the whole round failed on infrastructure: no information, redraw
@@ -267,6 +339,133 @@ async def _fill_slot(agent, request, cfg: AdaptiveSamplingConfig, collection: in
     raise AssertionError("unreachable: the last draw always emits")  # pragma: no cover
 
 
+INSIGHT_PROMPT = """You are a verifier that is given the solution an agent proposed for the following task:
+
+{task}
+
+============================== AGENT SOLUTION ==============================
+{attempt}
+============================== END OF AGENT SOLUTION ==============================
+
+The verifier ran and returned this output:
+
+Attempt FAILED: {feedback}
+
+As a verifier, you now have to produce a json with FIVE parts: 1) Summarize the agent attempt, 2) Give feedback, 3) Give the step at which it went wrong, 4) Provide the corrected step, 5) Give a one-sentence TL;DR hint.
+
+1) Summarize the attempt: one paragraph on what the agent did and what its final answer was. Do NOT critique yet.
+2) Give feedback: a paragraph on what went wrong, stopping at the FIRST thing that went wrong. Do NOT reveal any ground-truth value. Make it independent of the attempt (it will not be shown with your feedback).
+3) Give the step at which it went wrong: an integer, or -1 if you cannot identify one.
+4) Provide the corrected step: what the agent should have written for the wrong step, or an empty string.
+5) Give a one-sentence TL;DR hint: ONE sentence, plain language, no code, a concise pointer the agent can act on. Do NOT reveal ground-truth values.
+
+Output your answer in a JSON. Do NOT output any text except the JSON. The format should be:
+{{"summary": "...", "feedback": "...", "wrong_step_id": "integer", "corrected_step": "...", "hint": "..."}}"""
+
+
+def parse_insight(text: str) -> str | None:
+    """The one-sentence hint of the insight JSON (after any thinking), or None."""
+    import json
+    import re
+
+    text = text.rsplit("</think>", 1)[-1]
+    for match in reversed(list(re.finditer(r"\{.*\}", text, flags=re.S))):
+        try:
+            hint = json.loads(match.group(0)).get("hint")
+        except (ValueError, AttributeError):
+            continue
+        if isinstance(hint, str) and hint.strip():
+            return " ".join(hint.split())[:500]
+    m = re.search(r'"hint"\s*:\s*"((?:[^"\\]|\\.)*)"', text)
+    return " ".join(m.group(1).split())[:500] if m and m.group(1).strip() else None
+
+
+def _messages_text(messages) -> str:
+    out = []
+    for m in messages:
+        role = getattr(m, "role", None) or m.get("role")
+        content = getattr(m, "content", None) if not isinstance(m, dict) else m.get("content")
+        out.append(f"[{role}]\n{content}")
+    return "\n\n".join(out)
+
+
+async def generate_insight(iface, generation_args, task_messages, attempt_text: str,
+                           feedback: str, max_tokens: int) -> str | None:
+    """The policy's own TL;DR insight on a failed attempt (a separate generation)."""
+    from ..inference import InferenceRequest, LLMChatMessage
+
+    prompt = INSIGHT_PROMPT.format(task=_messages_text(task_messages)[-8000:],
+                                   attempt=attempt_text[-12000:],
+                                   feedback=feedback or "the answer was judged incorrect.")
+    req = InferenceRequest(prompt=[LLMChatMessage(role="user", content=prompt)],
+                           generation_args=generation_args, max_new_tokens=max_tokens)
+    response = await iface.agenerate(req)
+    return parse_insight(response.response.content)
+
+
+async def _fill_slot_tldr(agent, request, cfg: AdaptiveSamplingConfig, collection: int, slot: int,
+                          sem: asyncio.Semaphore, stats: dict):
+    """RLTL;DR: K sequential attempts on one task with self-generated insights; one group of the
+    K attempts plus (if any insight) one SFT rollout task -> insights."""
+    from .api import TokenRollout
+
+    k = request.rollouts_per_group
+    params = await agent.prepare_group_rollout(request)
+    stats["slots"] += 1
+    stats["prompts_drawn"] += 1
+    attempts, insights, task_messages = [], [], None
+    for _ in range(k):
+        rewards = [scalar_reward(r.reward) for r in attempts]
+        rate = (sum(r >= cfg.ngu_success_threshold for r in rewards) / len(rewards)) if rewards else 0.0
+        hints = list(insights) if insights and rate <= cfg.tldr_success_cap else []
+        async with sem:
+            episode = await params.run_episode(hints=hints) if hints else await params.run_episode()
+        rollout = await params.build_rollout(episode)
+        rollout.tldr_num_hints = len(hints)
+        stats["samples"] += 1
+        stats["tldr_conditioned"] += int(bool(hints))
+        if is_infra_error(rollout):
+            stats["infra_errors"] += 1
+            continue
+        attempts.append(rollout)
+        if task_messages is None and not hints:
+            task_messages = list(episode.conversation[:-1])
+        if scalar_reward(rollout.reward) >= cfg.ngu_success_threshold:
+            stats["tldr_solved"] += 1
+            continue
+        info = getattr(rollout, "verifier_info", None) or {}
+        feedback = info.get("feedback") or ""
+        last = episode.responses[-1]
+        attempt_text = getattr(last.response, "content", "") or ""
+        try:
+            insight = await generate_insight(request.inference_interface, request.generation_args,
+                                             task_messages or episode.conversation[:-1],
+                                             attempt_text, feedback, cfg.tldr_insight_tokens)
+        except Exception:  # noqa: BLE001 - an insight is optional
+            insight = None
+        stats["tldr_insights" if insight else "tldr_insight_failures"] += 1
+        if insight:
+            insights.append(insight)
+    rollouts = list(attempts)
+    builder = getattr(request.inference_interface, "insight_sft_sample", None)
+    if insights and builder is not None and task_messages is not None and cfg.tldr_sft_weight > 0:
+        ids, mask = builder(task_messages, insights)
+        ref = attempts[0]
+        sft = TokenRollout(trajectory=[ids], reward=0.0, generation_mask=[mask], logprobs=None,
+                           env_id=ref.env_id, problem_id=ref.problem_id,
+                           policy_epoch=[[(0, 0)]], kv_cache_epoch=[[(0, 0)]], num_evictions=[0])
+        sft.sft_weight = cfg.tldr_sft_weight
+        sft.tldr_insights = list(insights)
+        rollouts.append(sft)
+        stats["tldr_sft_samples"] += 1
+    stats["accepted"] += 1
+    stats["samples_per_prompt"].append(len(attempts))
+    from .api import RolloutGroup
+
+    return RolloutGroup(rollouts=rollouts, ngu_samples=len(attempts), ngu_rounds=len(attempts),
+                        ngu_outcome="tldr")
+
+
 async def adaptive_grouped_rollouts(agent, request) -> AsyncIterator:
     """Yield ``request.num_groups`` groups, filled by the adaptive slot loop (in slot order)."""
     cfg: AdaptiveSamplingConfig = request.adaptive
@@ -282,10 +481,35 @@ async def adaptive_grouped_rollouts(agent, request) -> AsyncIterator:
     stats = new_adaptive_stats()
     agent.adaptive_stats = stats
     sem = asyncio.Semaphore(max(1, request.num_groups * request.rollouts_per_group))
+    iface = request.inference_interface
+    if cfg.deadline_frac > 0 and hasattr(iface, "reset_cut"):
+        iface.reset_cut()
+    fill = _fill_slot
+    if cfg.tldr:
+        if getattr(agent, "supports_resume", False):  # the default single-turn episode takes hints
+            fill = _fill_slot_tldr
+        else:
+            import logging
+
+            logging.getLogger(__name__).warning(
+                "RLTL;DR needs the default single-turn episode; %s keeps plain sampling",
+                getattr(agent, "env_id", type(agent).__name__))
     tasks = [
-        asyncio.create_task(_fill_slot(agent, request, cfg, collection, slot, sem, stats))
+        asyncio.create_task(fill(agent, request, cfg, collection, slot, sem, stats))
         for slot in range(request.num_groups)
     ]
+    if cfg.deadline_frac > 0 and hasattr(iface, "cut_now"):
+        need = max(1, int(np.ceil(cfg.deadline_frac * len(tasks))))
+        done_count = [0]
+
+        def _on_done(_task):
+            done_count[0] += 1
+            if done_count[0] == need:
+                stats["deadline_at_groups"] = need
+                iface.cut_now()
+
+        for task in tasks:
+            task.add_done_callback(_on_done)
     try:
         for task in tasks:
             yield await task

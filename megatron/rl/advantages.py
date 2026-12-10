@@ -199,6 +199,25 @@ def group_advantages(
     return adv
 
 
+def positive_ratio_filter(advs: list[np.ndarray], ratio: float, seed: int = 0) -> list[np.ndarray]:
+    """RLTL;DR's positive-ratio filtering (arXiv 2609.37633 A.3.2): zero the advantages of randomly
+    chosen negative-advantage rollouts until at least ``ratio`` of the nonzero ones are positive."""
+    flat = np.concatenate(advs) if advs else np.zeros(0)
+    pos, neg = int((flat > 0).sum()), np.flatnonzero(flat < 0)
+    if ratio <= 0 or pos + len(neg) == 0 or pos / (pos + len(neg)) >= ratio:
+        return advs
+    keep_neg = int(np.floor(pos * (1 - ratio) / ratio)) if ratio < 1 else 0
+    rng = np.random.default_rng(seed)
+    drop = rng.permutation(neg)[: max(len(neg) - keep_neg, 0)]
+    flat = flat.copy()
+    flat[drop] = 0.0
+    out, start = [], 0
+    for a in advs:
+        out.append(flat[start: start + len(a)])
+        start += len(a)
+    return out
+
+
 def compute_advantages(
     rewards: Sequence[Sequence[float]],
     num_turns: Sequence[Sequence[int]],
@@ -207,15 +226,22 @@ def compute_advantages(
     std_norm: bool = True,
     extras: Sequence[tuple[float, int]] | None = None,
     zero_mask: Sequence[Sequence[bool]] | None = None,
+    positive_ratio: float = 0.0,
+    seed: int = 0,
 ) -> list[float]:
     """Flat per-turn advantages for variable-size groups (a rollout's advantage repeats per turn)."""
-    out: list[float] = []
-    for g, (group_rewards, group_turns) in enumerate(zip(rewards, num_turns)):
+    advs = []
+    for g, group_rewards in enumerate(rewards):
         extra_sum, extra_count = extras[g] if extras is not None else (0.0, 0)
         adv = group_advantages(group_rewards, mode=mode, std_norm=std_norm,
                                extra_sum=extra_sum, extra_count=extra_count)
         if zero_mask is not None:
             adv = np.where(np.asarray(zero_mask[g], dtype=bool), 0.0, adv)
+        advs.append(adv)
+    if positive_ratio > 0:
+        advs = positive_ratio_filter(advs, positive_ratio, seed)
+    out: list[float] = []
+    for adv, group_turns in zip(advs, num_turns):
         for a, t in zip(adv.tolist(), group_turns):
             out.extend([a] * int(t))
     return out

@@ -30,6 +30,64 @@ from ..server.api import InferenceServer
 logger = logging.getLogger(__name__)
 
 
+def decode_routed_experts(b64: str | None):
+    """The completion's ``routed_experts`` (vLLM ``--enable-return-routed-experts``, our fork's
+    ``oellm_routing_replay``) as int32 rows (position, layer, experts...).
+
+    Threshold mode sends those rows (2-D); the stock / full mode sends the dense
+    [tokens, layers, k] array, whose rows with all-equal ids (layers without an MoE, sentinel
+    rows) are not choices."""
+    if not b64:
+        return None
+    import base64
+    import io
+
+    import numpy as np
+
+    arr = np.load(io.BytesIO(base64.b64decode(b64)), allow_pickle=False)
+    if arr.ndim == 2:
+        return arr.astype(np.int32, copy=False)
+    if arr.ndim != 3:
+        raise ValueError(f"routed_experts of shape {arr.shape}")
+    valid = (arr != arr[..., :1]).any(-1)
+    pos, layer = np.nonzero(valid)
+    out = np.empty((len(pos), 2 + arr.shape[-1]), dtype=np.int32)
+    out[:, 0], out[:, 1], out[:, 2:] = pos, layer, arr[pos, layer]
+    return out
+
+
+def merge_routed_segments(segments: list):
+    """Routing-replay rows of a completion generated in segments: each segment's own new
+    positions (the tokens it generated) from that segment, the prompt from the first one.
+    ``segments``: [rows of a resumed response (or nothing), then (start position, rows) per
+    request]."""
+    import numpy as np
+
+    parts, prev_start = [], None
+    items = list(segments)
+    resumed = None
+    if items and not isinstance(items[0], tuple):
+        resumed = items.pop(0)
+    # positions [start_j, start_{j+1}) come from segment j; the first request also owns the prompt
+    bounds = [s for s, _ in items] + [None]
+    for j, (start, rows) in enumerate(items):
+        if rows is None:
+            continue
+        lo = 0 if (j == 0 and resumed is None) else start
+        hi = bounds[j + 1]
+        keep = rows[:, 0] >= lo
+        if hi is not None:
+            keep &= rows[:, 0] < hi
+        parts.append(rows[keep])
+    if resumed is not None and items:
+        parts.insert(0, resumed[resumed[:, 0] < items[0][0]])
+    elif resumed is not None:
+        parts.insert(0, resumed)
+    if not parts:
+        return None
+    return np.concatenate(parts).astype(np.int32, copy=False)
+
+
 def _completion_body(model: str, prompt_ids: list[int], gen: Any, stop_ids: list[int]) -> dict:
     top_p = getattr(gen, "top_p", None) or 1.0  # Megatron's 0 = off; vLLM wants (0, 1]
     top_k = getattr(gen, "top_k", None)
@@ -61,6 +119,13 @@ class VLLMRemote(InferenceServer, ReturnsTokens, ReturnsRaw):
     # the trainer's sequence length: a completion may run to it (Megatron-RL accepts a single-turn
     # rollout only if it ends in eod or fills exactly seq_length tokens)
     max_total_tokens: int | None = None
+    # segmented generation (async-lite collections, rl_algorithms.md): tokens per request, 0 = one
+    segment_tokens: int = 0
+    # DUET-style abort of runaway completions (checked between segments): no answer marker after
+    # abort_after_tokens / more than abort_trailing_tokens after the first marker; 0 = off
+    abort_after_tokens: int = 0
+    abort_trailing_tokens: int = 0
+    abort_markers: list[str] = ["</think>", "\\boxed"]
 
     _tokenizer: Any = PrivateAttr(None)
     _client: httpx.AsyncClient | None = PrivateAttr(None)
@@ -68,6 +133,7 @@ class VLLMRemote(InferenceServer, ReturnsTokens, ReturnsRaw):
     _sems: list[asyncio.Semaphore] = PrivateAttr(default_factory=list)
     _epoch: int = PrivateAttr(0)
     _stop_ids: list[int] = PrivateAttr(default_factory=list)
+    _cut: bool = PrivateAttr(False)
 
     @classmethod
     async def launch(cls, **kwargs) -> "VLLMRemote":
@@ -129,56 +195,158 @@ class VLLMRemote(InferenceServer, ReturnsTokens, ReturnsRaw):
             ids = [bos] + ids
         return ids
 
+    def insight_sft_sample(self, task_messages, insights: list[str]) -> tuple[list[int], list[bool]]:
+        """RLTL;DR internalization sample: the task (chat template, no generation prompt), then
+        one hint user message per insight; the mask marks the insight tokens (the SFT targets,
+        pi(f_1 .. f_I | g)). Built from separately tokenized pieces so the spans are exact."""
+        from megatron.rl.agent.reward_only_agent import HINT_HEADER
+
+        tok = self._tokenizer
+        messages = [m.model_dump() if hasattr(m, "model_dump") else dict(m) for m in task_messages]
+        ids = tok.apply_chat_template(messages, add_generation_prompt=False, tokenize=True,
+                                      enable_thinking=self.enable_thinking)
+        if hasattr(ids, "keys"):
+            ids = ids["input_ids"]
+        ids = list(ids)
+        bos = tok.bos_token_id
+        if self.add_bos and bos is not None and (not ids or ids[0] != bos):
+            ids = [bos] + ids
+        mask = [False] * len(ids)
+        enc = lambda text: tok.encode(text, add_special_tokens=False)  # noqa: E731
+        for i, insight in enumerate(insights):
+            head = enc("<|im_start|>user\n" + HINT_HEADER.format(i + 1))
+            body = enc(insight)
+            tail = enc("<|im_end|>\n")
+            ids += head + body + tail
+            mask += [False] * len(head) + [True] * len(body) + [False] * len(tail)
+        if tok.eos_token_id is not None:
+            ids.append(tok.eos_token_id)
+            mask.append(False)
+        return ids, mask
+
     def _pick(self) -> int:
         return min(range(len(self.endpoints)), key=lambda i: self._inflight[i])
 
-    async def base_generate(self, request: InferenceRequest) -> InferenceResponse:
+    async def _complete(self, body: dict) -> dict:
         client = self._ensure_client()
-        model = await self._resolve_model()
-        prompt_ids = self.render(request)
-        body = _completion_body(model, prompt_ids, request.generation_args, self._stop_ids)
-        if self.max_total_tokens:
-            budget = self.max_total_tokens - len(prompt_ids)
-            if budget < 1:
-                raise ValueError(f"prompt of {len(prompt_ids)} tokens leaves no room under {self.max_total_tokens}")
-            body["max_tokens"] = budget
         i = self._pick()
         self._inflight[i] += 1
-        epoch = self._epoch
         try:
             async with self._sems[i]:
                 r = await client.post(f"{self.endpoints[i]}/v1/completions", json=body)
                 if r.status_code >= 400:
                     raise RuntimeError(f"{self.endpoints[i]}: {r.status_code} {r.text[:500]}")
-                data = r.json()
+                return r.json()
         finally:
             self._inflight[i] -= 1
-        choice = data["choices"][0]
-        gen_ids = list(choice.get("token_ids") or [])
-        lp = choice.get("logprobs") or {}
-        logprobs = [float(x) if x is not None else 0.0 for x in (lp.get("token_logprobs") or [])]
-        if len(logprobs) != len(gen_ids):
-            raise RuntimeError(f"vLLM returned {len(logprobs)} logprobs for {len(gen_ids)} tokens")
+
+    def cut_now(self) -> None:
+        """Deadline (async-lite collections): in-flight completions stop at their next segment
+        boundary with finish_reason "deadline" (the caller masks or resumes them)."""
+        self._cut = True
+
+    def reset_cut(self) -> None:
+        self._cut = False
+
+    def _abort_reason(self, gen_ids: list[int]) -> str | None:
+        """DUET-style marker-gated abort: no answer marker after abort_after_tokens, or more than
+        abort_trailing_tokens after the first marker."""
+        if not (self.abort_after_tokens or self.abort_trailing_tokens) or not self.abort_markers:
+            return None
+        text = self._tokenizer.decode(gen_ids, skip_special_tokens=False)
+        hits = [text.find(m) for m in self.abort_markers if m in text]
+        if not hits:
+            if self.abort_after_tokens and len(gen_ids) >= self.abort_after_tokens:
+                return "abort"
+            return None
+        if self.abort_trailing_tokens:
+            first = min(hits)
+            after = len(self._tokenizer.encode(text[first:], add_special_tokens=False))
+            if after > self.abort_trailing_tokens:
+                return "abort"
+        return None
+
+    async def base_generate(self, request: InferenceRequest) -> InferenceResponse:
+        """One completion, generated in segments of ``segment_tokens`` (0: one request).
+
+        Between segments the completion may stop early: marker-gated abort (``abort_*``) or the
+        collection deadline (``cut_now``). ``request.resume_from`` (a previous response cut by the
+        deadline) continues that completion -- prompt + partial tokens re-sent to the server,
+        possibly with newer weights: ``policy_epoch`` records (generated token index, weight
+        epoch) per segment, the earlier segment's logprobs stay those of the older policy."""
+        self._ensure_client()
+        model = await self._resolve_model()
+        resume = getattr(request, "resume_from", None)
+        if resume is not None:
+            prompt_ids = list(resume.token_ids[: resume.prompt_length])
+            gen_ids = list(resume.token_ids[resume.prompt_length:])
+            logprobs = list(resume.logprobs or [])
+            epochs = [tuple(e) for e in resume.policy_epoch]
+            routed = [getattr(resume, "routed_experts", None)]
+        else:
+            prompt_ids = self.render(request)
+            gen_ids, logprobs, epochs, routed = [], [], [], []
+        budget = int(getattr(request.generation_args, "max_tokens", None) or 1024)
+        if self.max_total_tokens:
+            budget = self.max_total_tokens - len(prompt_ids)
+            if budget < 1:
+                raise ValueError(f"prompt of {len(prompt_ids)} tokens leaves no room under {self.max_total_tokens}")
+        if getattr(request, "max_new_tokens", None):
+            budget = min(budget, int(request.max_new_tokens))
+        finish = None
+        while finish is None:
+            left = budget - len(gen_ids)
+            if left < 1:
+                finish = "length"
+                break
+            n = min(left, self.segment_tokens) if self.segment_tokens else left
+            body = _completion_body(model, prompt_ids + gen_ids, request.generation_args, self._stop_ids)
+            body["max_tokens"] = n
+            epoch = self._epoch
+            if not epochs or epochs[-1][1] != epoch:
+                epochs.append((len(gen_ids), epoch))
+            data = await self._complete(body)
+            choice = data["choices"][0]
+            new_ids = list(choice.get("token_ids") or [])
+            lp = choice.get("logprobs") or {}
+            new_lps = [float(x) if x is not None else 0.0 for x in (lp.get("token_logprobs") or [])]
+            if len(new_lps) != len(new_ids):
+                raise RuntimeError(f"vLLM returned {len(new_lps)} logprobs for {len(new_ids)} tokens")
+            routed.append((len(prompt_ids) + len(gen_ids),
+                           decode_routed_experts(choice.get("routed_experts"))))
+            gen_ids += new_ids
+            logprobs += new_lps
+            server_finish = choice.get("finish_reason") or "stop"
+            if server_finish != "length" or (new_ids and new_ids[-1] in self._stop_ids):
+                finish = "stop" if server_finish == "length" else server_finish
+            elif len(gen_ids) >= budget:
+                finish = "length"
+            elif (reason := self._abort_reason(gen_ids)) is not None:
+                finish = reason
+            elif self._cut:
+                finish = "deadline"
         text = self._tokenizer.decode(gen_ids, skip_special_tokens=False)
         # Megatron-RL ends a finished single-turn completion in the tokenizer's eod (<eos>), while the
         # chat model stops at <|im_end|>: append the eod (no inference logprob; Megatron reuses the
         # trainer's own for it), as every pretraining chat document ends "<|im_end|><eos>"
         eod = self._tokenizer.eos_token_id
-        if gen_ids and eod is not None and gen_ids[-1] in self._stop_ids and gen_ids[-1] != eod:
+        if finish == "stop" and gen_ids and eod is not None and gen_ids[-1] in self._stop_ids \
+                and gen_ids[-1] != eod:
             gen_ids = gen_ids + [eod]
         content = text
         for t in ("<|im_end|>", self._tokenizer.eos_token):
             if t and content.endswith(t):
                 content = content[: -len(t)]
         return InferenceResponse(
+            routed_experts=merge_routed_segments(routed),
             response=LLMChatMessage(role="assistant", content=content),
             raw_text=self._tokenizer.decode(prompt_ids + gen_ids, skip_special_tokens=False),
             token_ids=prompt_ids + gen_ids,
             prompt_length=len(prompt_ids),
             logprobs=logprobs,
-            finish_reason=choice.get("finish_reason") or "stop",
-            policy_epoch=[(0, epoch)],
-            kv_cache_epoch=[(0, epoch)],
+            finish_reason=finish,
+            policy_epoch=[(int(i), int(e)) for i, e in epochs] or [(0, self._epoch)],
+            kv_cache_epoch=[(int(i), int(e)) for i, e in epochs] or [(0, self._epoch)],
             num_evictions=0,
         )
 
