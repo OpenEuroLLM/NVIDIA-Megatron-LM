@@ -243,7 +243,7 @@ class TestGroupedRollouts:
             pytest.param(4, "R", "B", id="num_groups_gt_1_rollout"),
         ],
     )
-    async def test_filter_groups_with_same_reward_rejected(
+    async def test_filter_groups_with_same_reward_rejected_when_streaming(
         self, num_groups, submission_granularity, consumption_granularity
     ):
         gen = MockGenerator(parallel_generation_tasks=8)
@@ -252,12 +252,30 @@ class TestGroupedRollouts:
             rollouts_per_group=2,
             inference_interface=MockInferenceInterface(),
             filter_groups_with_same_reward=True,
+            streaming=True,
             submission_granularity=submission_granularity,
             consumption_granularity=consumption_granularity,
         )
         with pytest.raises(AssertionError, match="filter_groups_with_same_reward"):
             async for _ in gen.get_grouped_rollouts(request):
                 pass
+
+    @pytest.mark.asyncio
+    async def test_filter_groups_with_same_reward_is_dynamic_sampling(self):
+        # MockGenerator's rewards equal the prompt index for every rollout of a group, so every
+        # group has the same reward: dynamic sampling drops them, draws new prompts and finally
+        # emits uninformative fallback groups so the caller still receives num_groups groups.
+        gen = MockGenerator(parallel_generation_tasks=8)
+        request = GroupedRolloutRequest(
+            num_groups=3,
+            rollouts_per_group=2,
+            inference_interface=MockInferenceInterface(),
+            filter_groups_with_same_reward=True,
+        )
+        groups = [g async for g in gen.get_grouped_rollouts(request)]
+        assert len(groups) == 3
+        assert all(g.ngu_outcome == "fallback" for g in groups)
+        assert gen.prepare_group_rollout_calls == 3 * 4  # max_draws_per_group = 4 per slot
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(

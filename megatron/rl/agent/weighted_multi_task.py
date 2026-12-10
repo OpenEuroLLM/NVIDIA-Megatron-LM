@@ -252,6 +252,7 @@ class WeightedMultiTask(
                     filter_groups_with_same_reward=request.filter_groups_with_same_reward,
                     submission_granularity=request.submission_granularity,
                     consumption_granularity=request.consumption_granularity,
+                    adaptive=request.adaptive,
                 )
                 generators.append(agent.get_grouped_rollouts(agent_request))
             else:

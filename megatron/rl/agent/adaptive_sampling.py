@@ -1,0 +1,270 @@
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+"""Adaptive grouped-rollout sampling: DAPO dynamic sampling and Never Give Up (NGU).
+
+One collection asks an agent for ``num_groups`` groups of ``K = rollouts_per_group`` completions.
+With adaptive sampling every one of those output slots is filled by a small loop:
+
+1. draw a prompt (a prompt carried over from an earlier collection first, else a fresh one) and
+   sample K completions for it (one *round*);
+2. classify the round (``classify_round``):
+
+   * ``easy``: every completion reaches ``ngu_success_threshold`` -- no gradient; the prompt is
+     dropped and the slot draws another one (DAPO dynamic sampling);
+   * ``accept``: the rewards differ (first round) or the round beats the best reward seen so far
+     for this prompt (later rounds, open-instruct's ``never_give_up_accept_on="better"``) -- the
+     slot emits one group with every kept completion of this prompt;
+   * ``unsolved``: all rewards equal and below the threshold. Without NGU the prompt is dropped
+     (DAPO). With NGU (Noukhovitch et al. 2026, arXiv 2609.13443) another round of K is sampled
+     with probability ``ngu_p`` (geometric number of rounds, mean K / (1 - p) samples) while the
+     prompt has used fewer than ``ngu_max_samples`` samples; otherwise the prompt is given up.
+
+3. with ``ngu_rounds_per_collection = R > 0`` a prompt that is still unsolved after R rounds in
+   this collection is *carried over*: its completions (with the collection they were generated
+   in) and reward counts wait in ``agent._ngu_pending`` and the prompt is retried first in the
+   next collection, while this slot draws a fresh prompt. This is the "async-lite" form of NGU:
+   the compute that a fully asynchronous trainer would move from easy to hard prompts moves at
+   collection granularity. Completions older than ``ngu_staleness`` collections are evicted from
+   the trainable group; their rewards stay in the group's baseline (``ngu_baseline_sum`` /
+   ``ngu_baseline_count`` on the emitted group, used by the ``ngu_anchor`` advantage).
+
+A slot draws at most ``max_draws_per_group`` prompts. The last draw is never carried over; if it
+is still not accepted, the slot emits that prompt's last round as is (``ngu_outcome="fallback"``,
+usually zero advantage) so the collection always returns ``num_groups`` groups. The give-up coin
+flips come from one RNG per (seed, collection, slot), independent of completion order.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import random
+from collections import deque
+from dataclasses import dataclass, field
+from typing import Any, AsyncIterator
+
+import numpy as np
+from pydantic import BaseModel
+
+EASY = "easy"
+ACCEPT = "accept"
+UNSOLVED = "unsolved"
+
+
+class AdaptiveSamplingConfig(BaseModel):
+    """Settings of the adaptive collection (see the module docstring)."""
+
+    filter_same_reward: bool = False
+    ngu_p: float = 0.0
+    ngu_max_samples: int | None = None
+    ngu_success_threshold: float = 1.0
+    ngu_rounds_per_collection: int = 0
+    ngu_staleness: int = 1
+    max_draws_per_group: int = 4
+    max_pending: int | None = None
+    seed: int = 0
+    reward_tol: float = 1e-6
+
+    @property
+    def enabled(self) -> bool:
+        return self.filter_same_reward or self.ngu_p > 0
+
+    def max_samples(self, k: int) -> int:
+        return self.ngu_max_samples if self.ngu_max_samples else 8 * k
+
+
+def scalar_reward(reward: Any) -> float:
+    """Rollout rewards are floats; a per-turn list counts as its sum."""
+    if isinstance(reward, (list, tuple)):
+        return float(sum(reward))
+    return float(reward)
+
+
+def classify_round(
+    rewards: list[float], best_before: float | None, threshold: float, tol: float = 1e-6
+) -> str:
+    """``easy`` / ``accept`` / ``unsolved`` for one round of K rewards of a prompt."""
+    r = np.asarray(rewards, dtype=np.float64)
+    if best_before is None:
+        if bool((r >= threshold - tol).all()):
+            return EASY
+        if float(r.max() - r.min()) > tol:
+            return ACCEPT
+        return UNSOLVED
+    if float(r.max()) > best_before + tol:
+        return ACCEPT
+    return UNSOLVED
+
+
+def ngu_continue(rng: random.Random, p: float, samples_so_far: int, k: int, cap: int) -> bool:
+    """Whether NGU samples another round of k for an unsolved prompt (geometric, capped)."""
+    if p <= 0 or samples_so_far + k > cap:
+        return False
+    return rng.random() < p
+
+
+@dataclass
+class PromptState:
+    """One prompt's NGU chain: its sampler handle, kept completions and reward counts."""
+
+    params: Any
+    first_collection: int
+    kept: list = field(default_factory=list)  # (rollout, collection it was generated in)
+    evicted_sum: float = 0.0
+    evicted_count: int = 0
+    best: float | None = None
+    samples: int = 0
+    rounds: int = 0
+    num_evicted: int = 0
+    carried_at: int = -1
+
+    def evict_stale(self, collection: int, staleness: int) -> None:
+        keep = []
+        for rollout, born in self.kept:
+            if collection - born > staleness:
+                self.evicted_sum += scalar_reward(rollout.reward)
+                self.evicted_count += 1
+                self.num_evicted += 1
+            else:
+                keep.append((rollout, born))
+        self.kept = keep
+
+
+def new_adaptive_stats() -> dict:
+    return {
+        "slots": 0,
+        "prompts_drawn": 0,
+        "prompts_resumed": 0,
+        "rounds": 0,
+        "samples": 0,
+        "easy": 0,
+        "given_up": 0,
+        "carried": 0,
+        "pending_dropped": 0,
+        "accepted": 0,
+        "accepted_first_round": 0,
+        "fallback": 0,
+        "evicted": 0,
+        # rounds (counted over the prompt's whole chain) at which accepted prompts were solved
+        "accept_rounds": [],
+        # samples used by every finished prompt (accepted, easy, given up, fallback)
+        "samples_per_prompt": [],
+    }
+
+
+def _emit(state: PromptState, collection: int, outcome: str, rollouts=None, **extra):
+    from .api import RolloutGroup
+
+    if rollouts is None:
+        rollouts = [r for r, _ in state.kept]
+        num_stale = sum(1 for _, born in state.kept if born < collection)
+    else:
+        num_stale = 0
+    return RolloutGroup(
+        rollouts=list(rollouts),
+        ngu_baseline_sum=state.evicted_sum if outcome == ACCEPT else 0.0,
+        ngu_baseline_count=state.evicted_count if outcome == ACCEPT else 0,
+        ngu_samples=state.samples,
+        ngu_rounds=state.rounds,
+        ngu_num_stale=num_stale,
+        ngu_num_evicted=state.num_evicted,
+        ngu_collections=collection - state.first_collection + 1,
+        ngu_outcome=outcome,
+        **extra,
+    )
+
+
+async def _run_round(state: PromptState, k: int, sem: asyncio.Semaphore) -> list:
+    async def one():
+        async with sem:
+            episode = await state.params.run_episode()
+        return await state.params.build_rollout(episode)
+
+    return list(await asyncio.gather(*[one() for _ in range(k)]))
+
+
+async def _fill_slot(agent, request, cfg: AdaptiveSamplingConfig, collection: int, slot: int,
+                     sem: asyncio.Semaphore, stats: dict):
+    rng = random.Random(f"ngu:{cfg.seed}:{collection}:{slot}")
+    k = request.rollouts_per_group
+    cap = max(cfg.max_samples(k), k)
+    ngu_p = cfg.ngu_p
+    pending: deque = agent._ngu_pending
+    stats["slots"] += 1
+    for draw in range(cfg.max_draws_per_group):
+        last_draw = draw == cfg.max_draws_per_group - 1
+        if pending and pending[0].carried_at < collection:  # never resume within its collection
+            state = pending.popleft()
+            state.evict_stale(collection, cfg.ngu_staleness)
+            stats["prompts_resumed"] += 1
+        else:
+            state = PromptState(params=await agent.prepare_group_rollout(request),
+                                first_collection=collection)
+            stats["prompts_drawn"] += 1
+        rounds_here = 0
+        while True:
+            round_rollouts = await _run_round(state, k, sem)
+            rounds_here += 1
+            state.rounds += 1
+            state.samples += k
+            stats["rounds"] += 1
+            stats["samples"] += k
+            rewards = [scalar_reward(r.reward) for r in round_rollouts]
+            verdict = classify_round(rewards, state.best, cfg.ngu_success_threshold,
+                                     cfg.reward_tol)
+            state.best = max(rewards) if state.best is None else max(state.best, max(rewards))
+            state.kept.extend((r, collection) for r in round_rollouts)
+            if verdict == ACCEPT:
+                stats["accepted"] += 1
+                stats["accepted_first_round"] += int(state.rounds == 1)
+                stats["accept_rounds"].append(state.rounds)
+                stats["samples_per_prompt"].append(state.samples)
+                stats["evicted"] += state.num_evicted
+                return _emit(state, collection, ACCEPT)
+            if verdict == UNSOLVED and ngu_continue(rng, ngu_p, state.samples, k, cap):
+                limit = cfg.ngu_rounds_per_collection
+                if limit and rounds_here >= limit and not last_draw:
+                    state.carried_at = collection
+                    pending.append(state)
+                    stats["carried"] += 1
+                    max_pending = cfg.max_pending or request.num_groups
+                    while len(pending) > max_pending:
+                        dropped = pending.popleft()
+                        stats["pending_dropped"] += 1
+                        stats["samples_per_prompt"].append(dropped.samples)
+                    break
+                continue
+            if last_draw:
+                stats["fallback"] += 1
+                stats["samples_per_prompt"].append(state.samples)
+                return _emit(state, collection, "fallback", rollouts=round_rollouts)
+            stats["easy" if verdict == EASY else "given_up"] += 1
+            stats["samples_per_prompt"].append(state.samples)
+            break
+    raise AssertionError("unreachable: the last draw always emits")  # pragma: no cover
+
+
+async def adaptive_grouped_rollouts(agent, request) -> AsyncIterator:
+    """Yield ``request.num_groups`` groups, filled by the adaptive slot loop (in slot order)."""
+    cfg: AdaptiveSamplingConfig = request.adaptive
+    assert cfg is not None and cfg.enabled
+    assert not request.streaming, (
+        "adaptive sampling (dynamic sampling / NGU) needs synchronous collections "
+        "(--no-rl-partial-rollouts)")
+    assert cfg.max_draws_per_group >= 1
+    if getattr(agent, "_ngu_pending", None) is None:
+        agent._ngu_pending = deque()
+    agent._adaptive_collection = getattr(agent, "_adaptive_collection", -1) + 1
+    collection = agent._adaptive_collection
+    stats = new_adaptive_stats()
+    agent.adaptive_stats = stats
+    sem = asyncio.Semaphore(max(1, request.num_groups * request.rollouts_per_group))
+    tasks = [
+        asyncio.create_task(_fill_slot(agent, request, cfg, collection, slot, sem, stats))
+        for slot in range(request.num_groups)
+    ]
+    try:
+        for task in tasks:
+            yield await task
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)

@@ -20,6 +20,7 @@ from ..inference import (
     ReturnsRaw,
 )
 from ..rollout_granularity import ConsumptionGranularity, SubmissionGranularity
+from .adaptive_sampling import AdaptiveSamplingConfig
 
 
 class AgentBaseModel(BaseModel, extra='allow'):
@@ -45,6 +46,8 @@ class GroupedRolloutRequest(Request):
     streaming: bool = False
     submission_granularity: SubmissionGranularity = "B"
     consumption_granularity: ConsumptionGranularity = "B"
+    # DAPO dynamic sampling / Never Give Up (agent/adaptive_sampling.py); None = the plain pipeline
+    adaptive: AdaptiveSamplingConfig | None = None
 
 
 class Rollout(AgentBaseModel):
@@ -83,6 +86,17 @@ class RolloutGroup(AgentBaseModel):
     rollouts: Rollouts
     batch_id: int = 0
     index_in_batch: int = 0
+    # Set by adaptive sampling (agent/adaptive_sampling.py): rewards of completions evicted as stale
+    # still enter the group baseline; samples / rounds / collections this prompt used; how many of
+    # the rollouts come from earlier collections; "accept" | "fallback" (None: plain pipeline).
+    ngu_baseline_sum: float = 0.0
+    ngu_baseline_count: int = 0
+    ngu_samples: int | None = None
+    ngu_rounds: int | None = None
+    ngu_num_stale: int = 0
+    ngu_num_evicted: int = 0
+    ngu_collections: int | None = None
+    ngu_outcome: str | None = None
 
     def __iter__(self):
         return iter(self.rollouts)
@@ -224,9 +238,9 @@ class _GranularityConfig(NamedTuple):
             request.submission_granularity == "B" and request.consumption_granularity == "G"
         ), "Batch submission with group consumption is not supported."
         assert not request.filter_groups_with_same_reward, (
-            "filter_groups_with_same_reward is not currently supported: dropped groups "
-            "are not regenerated, so non-streaming callers receive fewer groups than "
-            "requested and batch-order consumers stall on incomplete batches."
+            "filter_groups_with_same_reward is only supported for synchronous collections "
+            "(adaptive sampling, agent/adaptive_sampling.py, regenerates dropped groups); the "
+            "streaming pipeline would under-deliver groups and stall batch-order consumers."
         )
 
 
@@ -532,6 +546,18 @@ class GroupedRolloutGenerator(Agent, ABC):
         assert isinstance(
             request.inference_interface, ReturnsRaw
         ), "InferenceInterface must support raw_text return to provide rollouts."
+        adaptive = request.adaptive
+        if adaptive is None and request.filter_groups_with_same_reward and not request.streaming:
+            # DAPO dynamic sampling: drop all-same-reward groups and draw new prompts until
+            # num_groups informative groups are collected
+            adaptive = AdaptiveSamplingConfig(filter_same_reward=True)
+        if adaptive is not None and adaptive.enabled:
+            from .adaptive_sampling import adaptive_grouped_rollouts
+
+            request = request.model_copy(update={"adaptive": adaptive})
+            async for group in adaptive_grouped_rollouts(self, request):
+                yield group
+            return
         pipeline = _RolloutPipeline(
             agent=self,
             request=request,
