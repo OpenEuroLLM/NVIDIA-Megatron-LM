@@ -145,6 +145,9 @@ class PromptState:
     round_done: list = field(default_factory=list)
     round_cut: list = field(default_factory=list)  # (episode, collection it was cut in)
     resumed_round: list | None = None  # the completed interrupted round, classified next
+    # the sampled task (GroupRolloutParams.task): a state restored from an RL checkpoint has no
+    # params; they are rebuilt from it (agent.params_for_task) when the prompt is resumed
+    task: Any = None
 
     def evict_stale(self, collection: int, staleness: int) -> None:
         keep = []
@@ -220,15 +223,17 @@ async def _run_round(state: PromptState, k: int, sem: asyncio.Semaphore,
                      resume: list | None = None) -> tuple[list, list]:
     """(finished rollouts, cut episodes): k fresh samples, or the given cut episodes resumed."""
 
+    from .api import build_rollout_safely, run_episode_safely
+
     async def one(prev=None):
         async with sem:
             if prev is None:
-                episode = await state.params.run_episode()
+                episode = await run_episode_safely(state.params)
             else:
-                episode = await state.params.run_episode(resume=prev.responses[-1])
+                episode = await run_episode_safely(state.params, resume=prev.responses[-1])
         if _was_cut(episode):
             return None, episode
-        return await state.params.build_rollout(episode), None
+        return await build_rollout_safely(state.params, episode), None
 
     jobs = [one(ep) for ep in resume] if resume is not None else [one() for _ in range(k)]
     out = await asyncio.gather(*jobs)
@@ -247,6 +252,8 @@ async def _fill_slot(agent, request, cfg: AdaptiveSamplingConfig, collection: in
         last_draw = draw == cfg.max_draws_per_group - 1
         if pending and pending[0].carried_at < collection:  # never resume within its collection
             state = pending.popleft()
+            if state.params is None:  # restored from an RL checkpoint (megatron/rl/rl_state.py)
+                state.params = agent.params_for_task(request, state.task)
             state.evict_stale(collection, cfg.ngu_staleness)
             stats["prompts_resumed"] += 1
             if state.round_cut:
@@ -261,7 +268,8 @@ async def _fill_slot(agent, request, cfg: AdaptiveSamplingConfig, collection: in
                 state.round_done, pending_round = [], state.round_done + done
                 state.resumed_round = pending_round
         else:
-            state = PromptState(params=await agent.prepare_group_rollout(request),
+            params = await agent.prepare_group_rollout(request)
+            state = PromptState(params=params, task=getattr(params, "task", None),
                                 first_collection=collection)
             stats["prompts_drawn"] += 1
         rounds_here = 0
@@ -403,7 +411,12 @@ async def generate_insight(iface, generation_args, task_messages, attempt_text: 
                                    feedback=feedback or "the answer was judged incorrect.")
     req = InferenceRequest(prompt=[LLMChatMessage(role="user", content=prompt)],
                            generation_args=generation_args, max_new_tokens=max_tokens)
-    response = await iface.agenerate(req)
+    from ..inference import InferenceUnavailable
+
+    try:
+        response = await iface.agenerate(req)
+    except InferenceUnavailable:
+        return None
     insight = parse_insight(response.response.content)
     if insight is None and os.environ.get("MEGATRON_RL_TLDR_TEST_INSIGHT"):
         # GPU smoke tests only: an untrained model writes no JSON; exercise the hint / SFT paths
@@ -415,7 +428,7 @@ async def _fill_slot_tldr(agent, request, cfg: AdaptiveSamplingConfig, collectio
                           sem: asyncio.Semaphore, stats: dict):
     """RLTL;DR: K sequential attempts on one task with self-generated insights; one group of the
     K attempts plus (if any insight) one SFT rollout task -> insights."""
-    from .api import TokenRollout
+    from .api import TokenRollout, build_rollout_safely, run_episode_safely
 
     k = request.rollouts_per_group
     params = await agent.prepare_group_rollout(request)
@@ -427,8 +440,9 @@ async def _fill_slot_tldr(agent, request, cfg: AdaptiveSamplingConfig, collectio
         rate = (sum(r >= cfg.ngu_success_threshold for r in rewards) / len(rewards)) if rewards else 0.0
         hints = list(insights) if insights and rate <= cfg.tldr_success_cap else []
         async with sem:
-            episode = await params.run_episode(hints=hints) if hints else await params.run_episode()
-        rollout = await params.build_rollout(episode)
+            episode = (await run_episode_safely(params, hints=hints) if hints
+                       else await run_episode_safely(params))
+        rollout = await build_rollout_safely(params, episode)
         rollout.tldr_num_hints = len(hints)
         stats["samples"] += 1
         stats["tldr_conditioned"] += int(bool(hints))

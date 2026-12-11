@@ -4239,6 +4239,9 @@ def save_checkpoint_and_time(
         expt_dp_group=expt_dp_group,
         rng_state_key_prefix=rng_state_key_prefix,
     )
+    if args.perform_rl_step and has_rl_utils and not non_persistent_ckpt:
+        # RL sampler / NGU carry-over / deadline state next to the checkpoint (megatron/rl/rl_state.py)
+        rl_utils.save_rl_state(iteration)
 
     # Stop timer and compute time elapsed to save checkpoint. Stop timer before timers.log() call as it resets the timer.
     # Since timer.log() reports the min & max time, we do not need a barrier here.

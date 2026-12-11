@@ -280,11 +280,17 @@ class RewardOnlyAgent(RolloutGenerator, GroupedRolloutGenerator, PassAtEvaluatio
     ) -> GroupRolloutParams:
 
         prompt, golden = await self.get_prompt(validation=request.validation)
+        return self.params_for_task(request, {"prompt": prompt, "golden": golden})
 
+    def params_for_task(self, request, task: dict) -> GroupRolloutParams:
+        """The group's episode / rollout builders for a sampled task ``{"prompt", "golden"}``
+        (also used to rebuild NGU carry-over prompts from an RL checkpoint)."""
+        prompt, golden = task["prompt"], task["golden"]
         # Every rollout runs as a (possibly multi-turn) episode over the group's shared prompt.
         return GroupRolloutParams(
             run_episode=functools.partial(self._run_episode, request, prompt=prompt, golden=golden),
             build_rollout=functools.partial(self._rollout_from_episode, request, golden=golden),
+            task=task,
         )
 
     async def _evaluation(

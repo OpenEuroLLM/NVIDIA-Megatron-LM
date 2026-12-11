@@ -67,6 +67,8 @@ class NcclLibrary:
                                       ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p]
         lib.ncclCommDestroy.restype = ctypes.c_int
         lib.ncclCommDestroy.argtypes = [ctypes.c_void_p]
+        lib.ncclCommAbort.restype = ctypes.c_int
+        lib.ncclCommAbort.argtypes = [ctypes.c_void_p]
         self.lib = lib
 
     def check(self, result: int) -> None:
@@ -118,6 +120,12 @@ class NcclCommunicator:
         data = torch.zeros(1, dtype=torch.float32, device=self.device)
         self.all_reduce_sum_(data)
         torch.cuda.current_stream(self.device).synchronize()
+
+    def abort(self) -> None:
+        """Tear down without waiting for the peers (a group with a dead vLLM server)."""
+        if self.comm:
+            self.nccl.lib.ncclCommAbort(self.comm)
+            self.comm = ctypes.c_void_p()
 
     def destroy(self) -> None:
         if self.comm:

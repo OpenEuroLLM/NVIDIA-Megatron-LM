@@ -12,6 +12,12 @@ from ..inference.api import (
 )
 
 
+class InferenceUnavailable(RuntimeError):
+    """No inference server could serve a request (every server dead or excluded, or retries
+    exhausted). Rollout collection turns it into an ``infra_error`` rollout (dropped from its
+    group) instead of failing the collection."""
+
+
 class InferenceInterface(BaseModel):
     """Inference interface for chat models."""
 

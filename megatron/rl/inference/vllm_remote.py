@@ -7,6 +7,13 @@ the server saw), sends the token ids to ``/v1/completions`` of the least-loaded 
 gets back the generated token ids with their sampled-token logprobs. The weights are pushed
 by ``megatron/rl/vllm/weight_sync.py`` between rollout collections; this interface only
 stamps every response with the generation epoch it was produced under.
+
+Server failures (rl_validation.md): a request that fails on transport or with a 5xx is retried
+on another server (up to ``max_retries``); a server that then fails its health check leaves the
+pool (``exclude_server``) until a weight push reaches it again (``set_live_servers``). When no
+server is left, ``InferenceUnavailable`` is raised and the rollout becomes an ``infra_error``
+(dropped from its group). In-flight weight updates (full async RL, ``pause?mode=keep``) need no
+special handling here: a request frozen across a push keeps its exact per-token logprobs.
 """
 
 from __future__ import annotations
@@ -22,6 +29,7 @@ from pydantic import PrivateAttr
 
 from ..inference.inference_interface import (
     InferenceRequest,
+    InferenceUnavailable,
     InferenceResponse,
     LLMChatMessage,
     ReturnsRaw,
@@ -136,15 +144,26 @@ class VLLMRemote(InferenceServer, ReturnsTokens, ReturnsRaw):
     dp_ranks: int = 1
     affinity: bool = True
     affinity_slack: int = 16
+    # server failures: retries of one request on other servers; health-check timeout
+    max_retries: int = 3
+    health_timeout: float = 10.0
+    # tests: an httpx transport (httpx.MockTransport) for every client
+    transport: Any = None
 
     _tokenizer: Any = PrivateAttr(None)
     _client: httpx.AsyncClient | None = PrivateAttr(None)
+    # one (client, semaphores) per event loop: the async producer thread and the trainer's own
+    # loop (evaluation) each get theirs
+    _loops: dict = PrivateAttr(default_factory=dict)
     _inflight: list[int] = PrivateAttr(default_factory=list)
     _sems: list[asyncio.Semaphore] = PrivateAttr(default_factory=list)
     _epoch: int = PrivateAttr(0)
     _stop_ids: list[int] = PrivateAttr(default_factory=list)
     _cut: bool = PrivateAttr(False)
     _slot_inflight: list[int] = PrivateAttr(default_factory=list)
+    # servers out of the generation pool: dead, or not holding the current weights
+    _excluded: dict = PrivateAttr(default_factory=dict)  # server index -> reason
+    _infra: dict = PrivateAttr(default_factory=dict)
 
     @classmethod
     async def launch(cls, **kwargs) -> "VLLMRemote":
@@ -168,25 +187,41 @@ class VLLMRemote(InferenceServer, ReturnsTokens, ReturnsRaw):
         self._slot_inflight = [0] * (len(self.endpoints) * max(1, self.dp_ranks))
 
     def _ensure_client(self) -> httpx.AsyncClient:
-        # one client per event loop (the rollout loop is the asyncio loop of rank 0)
-        if self._client is None:
+        """The httpx client (and per-server semaphores) of the running event loop."""
+        key = id(asyncio.get_running_loop())
+        state = self._loops.get(key)
+        if state is None:
             n = self.max_concurrency * len(self.endpoints)
-            self._client = httpx.AsyncClient(
+            client = httpx.AsyncClient(
                 timeout=self.request_timeout,
                 limits=httpx.Limits(max_connections=n, max_keepalive_connections=n),
+                transport=self.transport,
             )
-            self._sems = [asyncio.Semaphore(self.max_concurrency) for _ in self.endpoints]
+            state = (client, [asyncio.Semaphore(self.max_concurrency) for _ in self.endpoints])
+            self._loops[key] = state
             if self.model_name is None:
                 self.model_name = ""  # resolved on the first request
-        return self._client
+        self._client, self._sems = state
+        return state[0]
+
+    def _loop_sems(self) -> list:
+        return self._loops[id(asyncio.get_running_loop())][1]
 
     async def _resolve_model(self) -> str:
         if self.model_name:
             return self.model_name
-        r = await self._client.get(f"{self.endpoints[0]}/v1/models")
-        r.raise_for_status()
-        self.model_name = r.json()["data"][0]["id"]
-        return self.model_name
+        client, last = self._ensure_client(), None
+        for i in self.live_servers():
+            try:
+                r = await client.get(f"{self.endpoints[i]}/v1/models", timeout=self.health_timeout)
+                r.raise_for_status()
+            except httpx.HTTPError as exc:
+                last = exc
+                self.exclude_server(i, f"/v1/models failed: {exc!r}")
+                continue
+            self.model_name = r.json()["data"][0]["id"]
+            return self.model_name
+        raise InferenceUnavailable(f"no vLLM server answers /v1/models: {last!r}")
 
     def render(self, request: InferenceRequest) -> list[int]:
         """The prompt token ids the trainer will score: the chat template (generation prompt)."""
@@ -236,14 +271,58 @@ class VLLMRemote(InferenceServer, ReturnsTokens, ReturnsRaw):
             mask.append(False)
         return ids, mask
 
+    # -- the generation pool
+    def live_servers(self) -> list[int]:
+        return [i for i in range(len(self.endpoints)) if i not in self._excluded]
+
+    def exclude_server(self, i: int, reason: str) -> None:
+        if i not in self._excluded:
+            logger.warning("vLLM server %s leaves the generation pool: %s", self.endpoints[i], reason)
+            self._infra["servers_excluded"] = self._infra.get("servers_excluded", 0) + 1
+        self._excluded[i] = reason
+
+    def set_live_servers(self, live: list[int]) -> None:
+        """The servers that hold the current weights (after a push); the others leave the pool."""
+        live = set(int(i) for i in live)
+        for i in range(len(self.endpoints)):
+            if i in live:
+                if self._excluded.pop(i, None) is not None:
+                    logger.warning("vLLM server %s rejoins the generation pool", self.endpoints[i])
+            else:
+                self.exclude_server(i, "missed the weight push")
+
+    def infra_stats(self, reset: bool = True) -> dict:
+        out = dict(self._infra)
+        out["servers_live"] = len(self.live_servers())
+        if reset:
+            self._infra = {}
+        return out
+
+    def _count(self, key: str) -> None:
+        self._infra[key] = self._infra.get(key, 0) + 1
+
+    async def _healthy(self, i: int) -> bool:
+        try:
+            r = await self._ensure_client().get(f"{self.endpoints[i]}/health", timeout=self.health_timeout)
+            return r.status_code == 200
+        except httpx.HTTPError:
+            return False
+
     def _pick(self, key: str | None = None) -> int:
-        """A (server, data-parallel rank) slot: server = slot // dp_ranks, rank = slot % dp_ranks."""
+        """A (server, data-parallel rank) slot: server = slot // dp_ranks, rank = slot % dp_ranks;
+        only slots of servers in the pool."""
         loads = self._slot_inflight
-        least = min(range(len(loads)), key=lambda j: loads[j])
+        dp = max(1, self.dp_ranks)
+        slots = [j for j in range(len(loads)) if j // dp not in self._excluded]
+        if not slots:
+            raise InferenceUnavailable(f"no vLLM server left in the pool ({self._excluded})")
+        least = min(slots, key=lambda j: loads[j])
         if key is None or not self.affinity:
             return least
         digest = hashlib.blake2b(key.encode(), digest_size=8).digest()
         pref = int.from_bytes(digest, "little") % len(loads)
+        if pref // dp in self._excluded:  # its server is gone: re-hash over the live slots
+            pref = slots[int.from_bytes(digest, "little") % len(slots)]
         return pref if loads[pref] <= loads[least] + self.affinity_slack else least
 
     @staticmethod
@@ -251,23 +330,37 @@ class VLLMRemote(InferenceServer, ReturnsTokens, ReturnsRaw):
         return hashlib.blake2b(array.array("i", prompt_ids).tobytes(), digest_size=16).hexdigest()
 
     async def _complete(self, body: dict, key: str | None = None) -> dict:
+        """POST one completion; on a transport error or a 5xx retry on another server (a server
+        failing its health check then leaves the pool). 4xx = a bad request: raised as is."""
         client = self._ensure_client()
-        slot = self._pick(key)
         dp = max(1, self.dp_ranks)
-        i, rank = divmod(slot, dp)
-        headers = {"X-data-parallel-rank": str(rank)} if dp > 1 else None
-        self._inflight[i] += 1
-        self._slot_inflight[slot] += 1
-        try:
-            async with self._sems[i]:
-                r = await client.post(f"{self.endpoints[i]}/v1/completions", json=body,
-                                      headers=headers)
-                if r.status_code >= 400:
+        last = None
+        for attempt in range(self.max_retries + 1):
+            slot = self._pick(key)
+            i, rank = divmod(slot, dp)
+            headers = {"X-data-parallel-rank": str(rank)} if dp > 1 else None
+            self._inflight[i] += 1
+            self._slot_inflight[slot] += 1
+            try:
+                async with self._loop_sems()[i]:
+                    r = await client.post(f"{self.endpoints[i]}/v1/completions", json=body,
+                                          headers=headers)
+                if r.status_code < 400:
+                    return r.json()
+                if r.status_code < 500:
                     raise RuntimeError(f"{self.endpoints[i]}: {r.status_code} {r.text[:500]}")
-                return r.json()
-        finally:
-            self._inflight[i] -= 1
-            self._slot_inflight[slot] -= 1
+                last = f"{self.endpoints[i]}: {r.status_code} {r.text[:200]}"
+            except httpx.TransportError as exc:  # connection refused / reset, timeouts
+                last = f"{self.endpoints[i]}: {type(exc).__name__}: {exc}"
+            finally:
+                self._inflight[i] -= 1
+                self._slot_inflight[slot] -= 1
+            self._count("requests_retried")
+            logger.warning("vLLM request failed (attempt %d): %s", attempt + 1, last)
+            if i not in self._excluded and not await self._healthy(i):
+                self.exclude_server(i, f"failed health check after: {last}")
+        self._count("requests_failed")
+        raise InferenceUnavailable(f"vLLM request failed after {self.max_retries + 1} attempts: {last}")
 
     def cut_now(self) -> None:
         """Deadline (async-lite collections): in-flight completions stop at their next segment
@@ -347,6 +440,11 @@ class VLLMRemote(InferenceServer, ReturnsTokens, ReturnsRaw):
             gen_ids += new_ids
             logprobs += new_lps
             server_finish = choice.get("finish_reason") or "stop"
+            if server_finish == "abort" and not self._cut:
+                # aborted by a weight push (pause?mode=abort): continue the completion as a new
+                # segment, under the new weights (its epoch is recorded at the next request)
+                self._count("aborted_resumed")
+                continue
             if server_finish != "length" or (new_ids and new_ids[-1] in self._stop_ids):
                 finish = "stop" if server_finish == "length" else server_finish
             elif len(gen_ids) >= budget:
@@ -390,6 +488,8 @@ class VLLMRemote(InferenceServer, ReturnsTokens, ReturnsRaw):
         pass
 
     async def kill(self) -> None:
-        if self._client is not None:
-            await self._client.aclose()
-            self._client = None
+        key = id(asyncio.get_running_loop())
+        state = self._loops.pop(key, None)
+        if state is not None:
+            await state[0].aclose()
+        self._client = None

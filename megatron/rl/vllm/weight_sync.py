@@ -271,7 +271,20 @@ def _packed_chunks(items: list[tuple[str, torch.Tensor]], buffer_bytes: int):
 
 
 class VLLMWeightSync:
-    """One trainer-side weight push per call to :meth:`sync` (called on every rank)."""
+    """One trainer-side weight push per call to :meth:`sync` (called on every rank).
+
+    Failure handling (rl_validation.md §3). Before each push rank 0 probes every server
+    (``GET /weight_info``): an unreachable server is skipped and stays out of the generation
+    pool; a server that reports a weight version other than the last one pushed to it was
+    restarted. Whenever the set of reachable servers changes (a server died, came back or was
+    restarted), the NCCL group is rebuilt over the reachable ones. A server whose push fails
+    (HTTP error) is dropped from this version; the push is retried once over the rest (the gather
+    is a collective, so rank 0 broadcasts the decision). ``self.live`` = the servers that hold
+    the pushed version; the rollout interface generates only on those. No reachable server
+    after ``OELLM_RL_VLLM_SERVER_WAIT_S`` (default 600) s: RuntimeError on every rank.
+    Not handled: a server dying in the middle of an NCCL broadcast (the broadcast blocks until
+    the distributed timeout); the disk push has no such window.
+    """
 
     def __init__(self, model_chunks, args) -> None:
         self.args = args
@@ -285,14 +298,73 @@ class VLLMWeightSync:
         self.buffer_bytes = args.rl_vllm_packed_buffer_mb * 2**20
         self.comm = None
         self.version = 0
+        self._init_failure_state()
 
-    # -- NCCL group with every worker of every server
-    def _init_nccl(self) -> None:
-        if self.rank != 0 or self.comm is not None:
+    def _init_failure_state(self) -> None:
+        self.live = list(range(len(self.servers)))  # servers holding the pushed version
+        self._group: tuple | None = None  # servers of the current NCCL group
+        self._pushed: dict[int, str] = {}  # server -> weight version string it got from us
+        self.probe_timeout = float(os.environ.get("OELLM_RL_VLLM_PROBE_TIMEOUT", "10"))
+        self.server_wait_s = float(os.environ.get("OELLM_RL_VLLM_SERVER_WAIT_S", "600"))
+        self.pause_mode = os.environ.get("OELLM_RL_VLLM_PAUSE_MODE", "wait")
+        self.events: list[str] = []  # failure events of the last sync (logged by the caller)
+
+    # -- server probing (rank 0)
+    def _probe(self) -> dict[int, str | None]:
+        """Reachable servers -> the weight version they report."""
+        def one(i):
+            try:
+                req = urllib.request.Request(f"{self.servers[i].base_url}/weight_info", method="GET")
+                with urllib.request.urlopen(req, timeout=self.probe_timeout) as r:
+                    return i, json.loads(r.read() or b"{}").get("weight_version")
+            except Exception:  # noqa: BLE001
+                return i, False
+        with ThreadPoolExecutor(max_workers=max(1, len(self.servers))) as exe:
+            res = dict(exe.map(one, range(len(self.servers))))
+        return {i: v for i, v in res.items() if v is not False}
+
+    def _reachable(self) -> list[int]:
+        start = time.time()
+        while True:
+            alive = self._probe()
+            for i in alive:  # restarted: it reports another version than the one we pushed
+                if i in self._pushed and str(alive[i]) != self._pushed[i]:
+                    self.events.append(f"server {i} restarted (version {alive[i]!r}, pushed {self._pushed[i]!r})")
+                    self._pushed.pop(i)
+                    if self._group is not None and i in self._group:
+                        self._group = None  # its engine lost the NCCL group: rebuild
+            lost = [i for i in range(len(self.servers)) if i not in alive]
+            for i in lost:
+                self._pushed.pop(i, None)
+            if lost:
+                self.events.append(f"unreachable: {[self.servers[i].base_url for i in lost]}")
+            if alive:
+                return sorted(alive)
+            if time.time() - start > self.server_wait_s:
+                return []
+            time.sleep(10)
+
+    def _bcast_int(self, value: int) -> int:
+        if not dist.is_initialized():  # single process (tests)
+            return int(value)
+        t = torch.tensor([value], dtype=torch.int64, device=torch.cuda.current_device())
+        dist.broadcast(t, src=0)
+        return int(t.item())
+
+    # -- NCCL group with every worker of the target servers
+    def _init_nccl(self, targets: list[int]) -> None:
+        if self.rank != 0:
             return
+        if self.comm is not None and self._group == tuple(targets):
+            return
+        if self.comm is not None:
+            self.comm.abort()
+            self.comm = None
+            self.events.append(f"NCCL group rebuilt over servers {targets}")
         from .nccl import NcclCommunicator, NcclLibrary
 
-        sizes = self.server_workers
+        sizes = [self.server_workers[i] for i in targets]
+        servers = [self.servers[i] for i in targets]
         world = 1 + sum(sizes)
         uid = NcclLibrary().unique_id()
         b64 = base64.b64encode(uid).decode()
@@ -302,7 +374,7 @@ class VLLMWeightSync:
                 "rank_offset": off, "world_size": world, "nccl_unique_id_b64": b64,
                 "packed": True, "packed_buffer_size_bytes": self.buffer_bytes,
                 "packed_num_buffers": 2}}))
-            for s, off in zip(self.servers, offsets)
+            for s, off in zip(servers, offsets)
         ]
         # the workers block in ncclCommInitRank until rank 0 joins: init them on side threads
         exe = ThreadPoolExecutor(max_workers=len(calls))
@@ -314,6 +386,7 @@ class VLLMWeightSync:
                 f.result()
         finally:
             exe.shutdown(wait=False)
+        self._group = tuple(targets)
         logger.info("vLLM weight push: NCCL group of %d (trainer + %s workers)", world, sizes)
 
     def _converted(self) -> Iterator[list[tuple[str, torch.Tensor]]]:
@@ -327,29 +400,94 @@ class VLLMWeightSync:
             yield [(n, t if t.is_cuda else t.to(dev, non_blocking=True)) for n, t in items]
 
     def sync(self, version: int | None = None) -> dict:
-        """Push the current weights; returns timing / count stats (rank 0)."""
+        """Push the current weights to every reachable server; returns stats (rank 0)."""
         self.version = self.version + 1 if version is None else int(version)
         t0 = time.time()
+        self.events = []
         if self.mode == "none":
             return {"mode": "none"}
-        if self.mode == "nccl":
-            stats = self._sync_nccl()
-        elif self.mode == "disk":
-            stats = self._sync_disk()
-        else:
+        if self.mode not in ("nccl", "disk"):
             raise ValueError(self.mode)
+        targets = self._reachable() if self.rank == 0 else []
+        stats: dict = {}
+        done: set[int] = set()
+        for attempt in range(2):
+            if self._bcast_int(0 if (self.rank != 0 or targets) else 1):
+                raise RuntimeError(f"vLLM weight push v{self.version}: no reachable server "
+                                   f"after {self.server_wait_s:.0f} s ({self.events})")
+            # rank 0 never raises inside a push: the other ranks are in the gather collectives
+            if self.mode == "nccl":  # a failed NCCL push (err) finishes on no server: ok = []
+                stats, ok, err = self._sync_nccl(targets)
+            else:
+                stats, ok, err = self._sync_disk(targets)
+            done |= set(ok)
+            failed = [i for i in targets if i not in done] if self.rank == 0 else []
+            if self.rank == 0 and (failed or err is not None):
+                self.events.append(f"push attempt {attempt + 1}: failed on servers {failed}: {err!r}")
+                if self.mode == "nccl" and self.comm is not None:
+                    self.comm.abort()
+                    self.comm, self._group = None, None
+            if not self._bcast_int(int(bool(failed)) if self.rank == 0 else 0) or attempt == 1:
+                break
+            if self.rank == 0:  # retry over the reachable servers that still lack this version
+                targets = [i for i in self._reachable() if i not in done]
+        if self.rank == 0:
+            self.live = sorted(done)
+            for i in self.live:
+                self._pushed[i] = str(self.version)
+            stats["live_servers"] = len(self.live)
+            if self.events:
+                stats["events"] = list(self.events)
+                logger.warning("vLLM weight push v%d: %s", self.version, self.events)
+        if self._bcast_int(int(self.rank == 0 and not self.live)):
+            raise RuntimeError(f"vLLM weight push v{self.version} reached no server ({self.events})")
         stats["seconds"] = time.time() - t0
         if self.rank == 0:
             logger.info("vLLM weight push v%d: %s", self.version, stats)
         return stats
 
-    def _sync_nccl(self) -> dict:
-        self._init_nccl()
+    def _fanout_tolerant(self, targets: list[int], call) -> list[int]:
+        """``call(server)`` on every target concurrently; the targets whose call succeeded."""
+        ok = []
+        # fault injection for the failure tests: OELLM_RL_TEST_FAIL_PUSH="<version>:<server>,..."
+        # (each entry fails one push attempt of that server at that version)
+        inject = [tuple(int(x) for x in t.split(":")) for t in
+                  os.environ.get("OELLM_RL_TEST_FAIL_PUSH", "").split(",") if ":" in t]
+        failed_before = getattr(self, "_injected", None)
+        if failed_before is None:
+            failed_before = self._injected = []
+
+        def run(i):
+            key = (self.version, i)
+            if getattr(call, "__name__", "") == "push_call" and \
+                    inject.count(key) > failed_before.count(key):
+                failed_before.append(key)
+                raise RuntimeError(f"injected push failure (version {self.version}, server {i})")
+            return call(self.servers[i])
+
+        with ThreadPoolExecutor(max_workers=max(1, len(targets))) as exe:
+            futures = {i: exe.submit(run, i) for i in targets}
+            for i, f in futures.items():
+                try:
+                    f.result()
+                    ok.append(i)
+                except Exception as exc:  # noqa: BLE001
+                    self.events.append(f"{self.servers[i].base_url}: {exc!r}")
+        return ok
+
+    def _sync_nccl(self, targets: list[int]) -> tuple[dict, list[int], Exception | None]:
         n_tensors = n_bytes = 0
+        err = None
         if self.rank == 0:
-            _fanout([lambda s=s: s.post("/start_weight_update") for s in self.servers])
-        for items in self._converted():
-            if self.rank != 0 or not items:
+            try:
+                self._init_nccl(targets)
+                started = self._fanout_tolerant(targets, lambda s: s.post("/start_weight_update"))
+                if started != list(targets):  # the group needs every member
+                    raise RuntimeError(f"start_weight_update failed on {set(targets) - set(started)}")
+            except Exception as exc:  # noqa: BLE001
+                err = exc
+        for items in self._converted():  # every rank walks the whole gather (collectives)
+            if self.rank != 0 or not items or err is not None:
                 continue
             # widest elements first: the receiver views each tensor straight out of the packed
             # uint8 buffer (unpack_tensor), so every offset must be a multiple of its element size
@@ -357,26 +495,29 @@ class VLLMWeightSync:
             info = {"names": [n for n, _ in items],
                     "dtype_names": [str(t.dtype).split(".")[-1] for _, t in items],
                     "shapes": [list(t.shape) for _, t in items]}
-            exe = ThreadPoolExecutor(max_workers=len(self.servers))
-            futures = [exe.submit(s.post, "/update_weights", {"update_info": info})
-                       for s in self.servers]
+            exe = ThreadPoolExecutor(max_workers=len(targets))
+            futures = [exe.submit(self.servers[i].post, "/update_weights", {"update_info": info})
+                       for i in targets]
             try:
                 for chunk in _packed_chunks(items, self.buffer_bytes):
                     self.comm.broadcast(chunk, src=0)
                 torch.cuda.current_stream().synchronize()
                 for f in futures:
                     f.result()
+            except Exception as exc:  # noqa: BLE001
+                err = exc
             finally:
                 exe.shutdown(wait=False)
             n_tensors += len(items)
             n_bytes += sum(t.numel() * t.element_size() for _, t in items)
-        if self.rank == 0:
-            _fanout([lambda s=s: s.post("/finish_weight_update",
-                                        {"weight_version": str(self.version)})
-                     for s in self.servers])
-        return {"mode": "nccl", "tensors": n_tensors, "gbytes": n_bytes / 1e9}
+        ok: list[int] = []
+        if self.rank == 0 and err is None:
+            def push_call(s):
+                s.post("/finish_weight_update", {"weight_version": str(self.version)})
+            ok = self._fanout_tolerant(targets, push_call)
+        return {"mode": "nccl", "tensors": n_tensors, "gbytes": n_bytes / 1e9}, ok, err
 
-    def _sync_disk(self) -> dict:
+    def _sync_disk(self, targets: list[int]) -> tuple[dict, list[int], Exception | None]:
         from safetensors.torch import save_file
 
         root = self.args.rl_vllm_sync_dir
@@ -384,27 +525,36 @@ class VLLMWeightSync:
             raise ValueError("--rl-vllm-weight-sync disk needs --rl-vllm-sync-dir")
         out = os.path.join(root, f"v{self.version:06d}")
         files, n_tensors, n_bytes = [], 0, 0
-        if self.rank == 0:
+        err = None
+        written = os.path.isdir(out)  # a retry reuses the files of the first attempt
+        if self.rank == 0 and not written:
             os.makedirs(out + ".partial", exist_ok=True)
         for i, items in enumerate(self._converted()):
             if self.rank != 0 or not items:
                 continue
             name = f"group-{i:05d}.safetensors"
-            save_file({n: t.detach().contiguous().cpu() for n, t in items},
-                      os.path.join(out + ".partial", name), metadata={"format": "pt"})
+            if not written and err is None:
+                try:
+                    save_file({n: t.detach().contiguous().cpu() for n, t in items},
+                              os.path.join(out + ".partial", name), metadata={"format": "pt"})
+                except Exception as exc:  # noqa: BLE001
+                    err = exc
             files.append(name)
             n_tensors += len(items)
             n_bytes += sum(t.numel() * t.element_size() for _, t in items)
-        if self.rank == 0:
-            os.replace(out + ".partial", out)
+        ok: list[int] = []
+        if self.rank == 0 and err is None:
+            if not written:
+                os.replace(out + ".partial", out)
             payload = {"update_info": {"path": out, "files": files}}
-            _fanout([lambda s=s: s.post("/start_weight_update") for s in self.servers])
-            _fanout([lambda s=s: s.post("/update_weights", payload) for s in self.servers])
-            _fanout([lambda s=s: s.post("/finish_weight_update",
-                                        {"weight_version": str(self.version)})
-                     for s in self.servers])
+
+            def push_call(s):
+                s.post("/start_weight_update")
+                s.post("/update_weights", payload)
+                s.post("/finish_weight_update", {"weight_version": str(self.version)})
+            ok = self._fanout_tolerant(targets, push_call)
             self._prune(root)
-        return {"mode": "disk", "tensors": n_tensors, "gbytes": n_bytes / 1e9, "path": out}
+        return {"mode": "disk", "tensors": n_tensors, "gbytes": n_bytes / 1e9, "path": out}, ok, err
 
     def _prune(self, root: str) -> None:
         keep = max(1, int(self.args.rl_vllm_sync_keep))
@@ -412,20 +562,23 @@ class VLLMWeightSync:
         for d in versions[:-keep]:
             shutil.rmtree(os.path.join(root, d), ignore_errors=True)
 
-    # -- generation control around a sync
-    def pause(self) -> None:
+    # -- generation control around a sync (the live servers only)
+    def pause(self, mode: str | None = None) -> None:
+        """``mode``: wait (synchronous collections: drain), keep (full async RL: freeze
+        in-flight requests, they continue after the push), abort."""
         if self.rank == 0:
-            _fanout([lambda s=s: s.post("/pause?mode=wait") for s in self.servers])
+            m = mode or self.pause_mode
+            self._fanout_tolerant(self.live, lambda s: s.post(f"/pause?mode={m}"))
 
     def resume(self) -> None:
         if self.rank == 0:
-            _fanout([lambda s=s: s.post("/resume") for s in self.servers])
+            self._fanout_tolerant(list(range(len(self.servers))), lambda s: s.post("/resume"))
 
     def shutdown(self) -> None:
         if self.comm is not None:
             try:
-                _fanout([lambda s=s: s.post("/shutdown_weight_transfer_engine")
-                         for s in self.servers])
+                self._fanout_tolerant(list(self._group or ()), lambda s: s.post(
+                    "/shutdown_weight_transfer_engine"))
             finally:
                 self.comm.destroy()
                 self.comm = None

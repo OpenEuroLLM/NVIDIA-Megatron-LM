@@ -16,6 +16,7 @@ from ..inference import (
     InferenceInterface,
     InferenceRequest,
     InferenceResponse,
+    InferenceUnavailable,
     LLMChatMessage,
     ReturnsRaw,
 )
@@ -131,6 +132,39 @@ class GroupRolloutParams(NamedTuple):
 
     run_episode: Callable[[], Awaitable[EpisodeResult]]
     build_rollout: Callable[[EpisodeResult], Awaitable[Rollout]]
+    # the sampled task, serializable (RL checkpoint state: NGU carry-over prompts are rebuilt
+    # from it with agent.params_for_task); None for agents that do not support resume
+    task: Any = None
+
+
+class InfraErrorEpisode(NamedTuple):
+    """An episode whose generation failed on infrastructure (no inference server)."""
+
+    error: str
+    responses: tuple = ()
+
+
+def infra_error_rollout(error: str) -> "TokenRollout":
+    """Placeholder for a rollout lost to an infrastructure error: dropped from its group by the
+    collection (adaptive_sampling.is_infra_error / rl_utils.drop_infra_error_rollouts)."""
+    rollout = TokenRollout(trajectory=[[0]], reward=0.0, generation_mask=[[False]], logprobs=[[]],
+                           policy_epoch=[[(0, 0)]], kv_cache_epoch=[[(0, 0)]], num_evictions=[0])
+    rollout.infra_error = error
+    return rollout
+
+
+async def run_episode_safely(params: "GroupRolloutParams", **kwargs):
+    """``params.run_episode`` with inference outages turned into an ``InfraErrorEpisode``."""
+    try:
+        return await params.run_episode(**kwargs)
+    except InferenceUnavailable as exc:
+        return InfraErrorEpisode(error=f"InferenceUnavailable: {exc}")
+
+
+async def build_rollout_safely(params: "GroupRolloutParams", episode):
+    if isinstance(episode, InfraErrorEpisode):
+        return infra_error_rollout(episode.error)
+    return await params.build_rollout(episode)
 
 
 class ContrastiveRollout(AgentBaseModel):
@@ -424,7 +458,7 @@ class _RolloutPipeline:
 
     @trace_async_exceptions(verbose=True)
     async def _infer_one(self, item: _InferWorkItem) -> None:
-        episode = await item.params.run_episode()
+        episode = await run_episode_safely(item.params)
         inferred_at = time.monotonic()
         self.gate.release_for("R")
         if item.infer_dequeued_at:
@@ -453,7 +487,7 @@ class _RolloutPipeline:
                 completed = pending.pop(inferred.item.group_id)
                 completed.sort(key=lambda item: item.item.rollout_idx)
                 rollouts = await asyncio.gather(
-                    *[item.item.params.build_rollout(item.episode) for item in completed]
+                    *[build_rollout_safely(item.item.params, item.episode) for item in completed]
                 )
                 self.assembled_count += 1
                 # NOTE: this filter is currently non-functional dead code:

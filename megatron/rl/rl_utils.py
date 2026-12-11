@@ -9,6 +9,8 @@ import json
 import logging
 import math
 import os
+import threading
+import time
 from collections import Counter, defaultdict
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
@@ -698,6 +700,102 @@ def get_inference_interface(args, loop, model):
 
 _ROLLOUT_GENERATOR = None
 _ROLLOUT_AGENT = None
+# full async RL (megatron/rl/async_rollouts.py): the producer and the RL-state snapshot of the
+# last batch the trainer took (what a checkpoint saves)
+_ASYNC_PRODUCER = None
+_ASYNC_TAKEN_SNAPSHOT = None
+_ASYNC_BATCH_STATS = None
+# per-collection extras for the "RL collection" line (server pool, async staleness / timing)
+_RL_EXTRA_METRICS: dict = {}
+
+
+def async_max_ahead() -> int:
+    """OELLM_RL_ASYNC_MAX_AHEAD > 0: full async RL with at most that many batches in flight."""
+    return int(os.environ.get('OELLM_RL_ASYNC_MAX_AHEAD', '0') or 0)
+
+
+def maybe_restore_rl_state(args, agent) -> None:
+    """After a (non-finetune) checkpoint load: restore the agents' sampler / NGU / deadline
+    state saved with that checkpoint (megatron/rl/rl_state.py)."""
+    from megatron.rl import rl_state
+
+    iteration = int(getattr(args, 'iteration', 0) or 0)
+    if not getattr(args, 'load', None) or iteration <= 0 or getattr(args, 'finetune', False):
+        return
+    path = rl_state.state_path(args.load, iteration)
+    if not os.path.exists(path):
+        log_single_rank(logger, logging.WARNING,
+                        f"no RL state at {path}: the rollout agent starts fresh (sampler from its seed, "
+                        f"no NGU carry-over)")
+        return
+    with open(path, 'rb') as f:
+        blob = f.read()
+    state = rl_state.restore(agent, blob)
+    log_single_rank(logger, logging.INFO,
+                    f"RL state restored from {path}: digest {rl_state.digest(state)} "
+                    f"({rl_state.summary(state)})")
+
+
+def save_rl_state(iteration: int) -> None:
+    """Rank 0, after Megatron saved iteration ``iteration``: the RL state next to it."""
+    from megatron.rl import rl_state
+
+    args = get_args()
+    if torch.distributed.get_rank() != 0 or not args.save or _ROLLOUT_AGENT is None:
+        return
+    blob = _ASYNC_TAKEN_SNAPSHOT if _ASYNC_PRODUCER is not None else rl_state.dumps(_ROLLOUT_AGENT)
+    if blob is None:
+        return
+    path = rl_state.state_path(args.save, iteration)
+    rl_state.write(path, blob)
+    logger.info(f"RL state saved to {path}: digest {rl_state.digest(blob)} ({rl_state.summary(blob)})")
+
+
+def _log_rl_state_digest(iteration: int) -> None:
+    """OELLM_RL_STATE_DIGEST=1 (resume tests): the RL state digest before each collection."""
+    if os.environ.get('OELLM_RL_STATE_DIGEST') != '1' or _ROLLOUT_AGENT is None:
+        return
+    from megatron.rl import rl_state
+
+    blob = _ASYNC_TAKEN_SNAPSHOT if _ASYNC_PRODUCER is not None else rl_state.dumps(_ROLLOUT_AGENT)
+    if blob is not None:
+        logger.info(f"RL state digest {iteration}: {rl_state.digest(blob)} ({rl_state.summary(blob)})")
+
+
+def _async_rollouts(args, inference_interface, n_prompts, samples_per_group):
+    """Rank 0, full async RL: the next batch of the producer (started on the first call)."""
+    global _ASYNC_PRODUCER, _ASYNC_TAKEN_SNAPSHOT, _ASYNC_BATCH_STATS
+    from megatron.rl import rl_state
+    from megatron.rl.async_rollouts import AsyncRolloutProducer
+
+    if _ASYNC_PRODUCER is None:
+        def collect(loop):
+            gen = get_rollout_generator(args, inference_interface, n_prompts, samples_per_group)
+            groups = [loop.run_until_complete(anext(gen)) for _ in range(n_prompts)]
+            while True:
+                try:
+                    loop.run_until_complete(anext(gen))
+                    raise AssertionError("Unexpected group left in generator.")
+                except StopAsyncIteration:
+                    break
+            return groups
+
+        _ASYNC_PRODUCER = AsyncRolloutProducer(
+            collect=collect, snapshot=lambda: rl_state.dumps(_ROLLOUT_AGENT),
+            stats=lambda: copy.deepcopy(collect_adaptive_stats()),
+            epoch=lambda: inference_interface._epoch, max_ahead=async_max_ahead())
+    batch = _ASYNC_PRODUCER.take()
+    _ASYNC_TAKEN_SNAPSHOT, _ASYNC_BATCH_STATS = batch.snapshot, batch.stats
+    epochs = [e for g in batch.groups for r in g for turn in (r.policy_epoch or []) for _, e in turn]
+    it = args.curr_iteration
+    _RL_EXTRA_METRICS.update({
+        'async_batch': batch.index, 'async_wait_s': _ASYNC_PRODUCER.wait_seconds,
+        'async_gen_s': batch.gen_seconds,
+        'async_staleness_max': it - min(epochs) if epochs else 0,
+        'async_staleness_mean': float(it - np.mean(epochs)) if epochs else 0.0,
+        'async_overlap_s': max(0.0, batch.gen_seconds - _ASYNC_PRODUCER.wait_seconds),
+    })
+    return batch.groups
 
 
 def get_rollout_generator(args, inference_interface, n_prompts, samples_per_group):
@@ -710,6 +808,7 @@ def get_rollout_generator(args, inference_interface, n_prompts, samples_per_grou
         agent = _ROLLOUT_AGENT
         if agent is None:
             agent = get_agent(args, parallel_generation_tasks=parallel_generation_tasks)
+            maybe_restore_rl_state(args, agent)
         request = GroupedRolloutRequest(
             num_groups=n_prompts,
             streaming=streaming,
@@ -795,8 +894,9 @@ def get_environment_rollouts(
         ) as inference_interface:
 
             with nvtx_range("rl/inference-setup", time=True):
-                # Asyncronously run inference and rollout collection
-                rollout_generator = get_rollout_generator(
+                # Asyncronously run inference and rollout collection (full async RL: the
+                # producer thread builds its own generators)
+                rollout_generator = None if async_max_ahead() > 0 else get_rollout_generator(
                     args, inference_interface, n_prompts, samples_per_group
                 )
 
@@ -809,14 +909,23 @@ def get_environment_rollouts(
                         logging.INFO,
                         f"Collecting rollouts, Iteration {args.curr_iteration}...",
                     )
-                    rollouts = [
-                        loop.run_until_complete(anext(rollout_generator)) for _ in range(n_prompts)
-                    ]
+                    _log_rl_state_digest(args.curr_iteration)
+                    if async_max_ahead() > 0 and args.rl_inference_backend == 'vllm':
+                        rollouts = _async_rollouts(args, inference_interface, n_prompts,
+                                                   samples_per_group)
+                    else:
+                        rollouts = [
+                            loop.run_until_complete(anext(rollout_generator))
+                            for _ in range(n_prompts)
+                        ]
+                    if hasattr(inference_interface, 'infra_stats'):
+                        _RL_EXTRA_METRICS.update(
+                            {f'vllm_{k}': v for k, v in inference_interface.infra_stats().items()})
                     # In deterministic mode, sort rollouts by problem_id for consistent ordering
                     # regardless of completion order due to system timing jitter.
                     if torch.are_deterministic_algorithms_enabled():
                         rollouts.sort(key=lambda group: group[0].problem_id if group and group[0].problem_id else "")
-                    if not args.rl_partial_rollouts:
+                    if not args.rl_partial_rollouts and async_max_ahead() == 0:
                         while True:
                             try:
                                 loop.run_until_complete(anext(rollout_generator))
@@ -1517,7 +1626,11 @@ def adaptive_sampling_metrics(stats_by_env: dict[str, dict]) -> dict:
 
 
 def collect_adaptive_stats() -> dict[str, dict]:
-    """The rank-0 agents' adaptive-sampling stats of the last collection, keyed by env_id."""
+    """The rank-0 agents' adaptive-sampling stats of the last collection, keyed by env_id
+    (full async RL: those of the batch the trainer took, not of the one being generated)."""
+    if _ASYNC_PRODUCER is not None and _ASYNC_BATCH_STATS is not None \
+            and threading.current_thread() is threading.main_thread():
+        return _ASYNC_BATCH_STATS
     out = {}
     for i, agent in enumerate(_sub_agents()):
         st = getattr(agent, 'adaptive_stats', None)
@@ -2472,6 +2585,8 @@ def get_grpo_data_iterator(
         summary['mean_reward'] = float(np.mean([np.mean(g) for g in group_stats.rewards]))
         summary['num_groups'] = len(group_stats.rewards)
         summary['num_samples'] = sum(len(g) for g in group_stats.rewards)
+        summary.update(_RL_EXTRA_METRICS)
+        _RL_EXTRA_METRICS.clear()
         log_single_rank(
             logger, logging.INFO,
             f"RL collection {iteration}: " + " ".join(
@@ -2715,13 +2830,23 @@ def _vllm_inference_mode(model: list[LanguageModule]):
 
         _VLLM_WEIGHT_SYNC = VLLMWeightSync(model, args)
     if _VLLM_SYNCED_ITERATION != iteration:
+        # full async RL: freeze the in-flight requests (they continue under the new weights)
+        # instead of draining them
+        mode = 'keep' if async_max_ahead() > 0 else None
         with torch.no_grad():
-            _VLLM_WEIGHT_SYNC.pause()
+            t0 = time.time()
+            _VLLM_WEIGHT_SYNC.pause(mode)
             stats = _VLLM_WEIGHT_SYNC.sync(version=iteration)
             _VLLM_WEIGHT_SYNC.resume()
+            stats['paused_s'] = time.time() - t0
         _VLLM_SYNCED_ITERATION = iteration
         log_single_rank(logger, logging.INFO, f"vLLM weights pushed for iteration {iteration}: {stats}")
+        _RL_EXTRA_METRICS['vllm_push_paused_s'] = stats['paused_s']
+        if stats.get('events'):
+            _RL_EXTRA_METRICS['vllm_push_events'] = len(stats['events'])
     inference_interface = get_inference_interface(args, loop, model)
+    if torch.distributed.get_rank() == 0:
+        inference_interface.set_live_servers(_VLLM_WEIGHT_SYNC.live)
     inference_interface.set_generation_epoch(iteration)
     yield inference_interface
 
