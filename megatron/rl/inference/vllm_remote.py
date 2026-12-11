@@ -348,6 +348,7 @@ class VLLMRemote(InferenceServer, ReturnsTokens, ReturnsRaw):
                 if r.status_code < 400:
                     return r.json()
                 if r.status_code < 500:
+                    logger.error("vLLM rejected a request: %s %s", r.status_code, r.text[:500])
                     raise RuntimeError(f"{self.endpoints[i]}: {r.status_code} {r.text[:500]}")
                 last = f"{self.endpoints[i]}: {r.status_code} {r.text[:200]}"
             except httpx.TransportError as exc:  # connection refused / reset, timeouts

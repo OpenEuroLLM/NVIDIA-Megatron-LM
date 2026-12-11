@@ -49,6 +49,8 @@ import torch.distributed as dist
 logger = logging.getLogger(__name__)
 
 _LAYER = re.compile(r"^decoder\.layers\.(\d+)\.")
+_MTP = re.compile(r"^mtp\.layers\.")
+MTP_GROUP = "mtp"  # the gather group of the MTP head (after the decoder layers)
 _EXPERT = re.compile(r"(\.mlp\.experts\.linear_fc\d\.weight)(\d+)(_[wv])?$")
 
 
@@ -204,12 +206,20 @@ class CheckpointLayoutGatherer:
         sd = self._state_dict()
         self.last_keys = list(sd)
         offset = self.ep_rank * self.local_experts
-        groups: dict[int | None, list[str]] = defaultdict(list)
+        groups: dict[int | str | None, list[str]] = defaultdict(list)
+        # the MTP head (drafter of the servers' speculative decoding) travels only with
+        # OELLM_RL_PUSH_MTP=1: the servers' refit must route mtp.* to the drafter (rl_validation.md)
+        push_mtp = os.environ.get("OELLM_RL_PUSH_MTP", "0") == "1"
         for name in sd:
+            if _MTP.match(name):
+                if push_mtp:
+                    groups[MTP_GROUP].append(name)
+                continue
             m = _LAYER.match(name)
             groups[int(m.group(1)) if m else None].append(name)
         order = [None] if None in groups else []
-        order += sorted(k for k in groups if k is not None)
+        order += sorted(k for k in groups if isinstance(k, int))
+        order += [MTP_GROUP] if MTP_GROUP in groups else []
         for g in order:
             names = sorted(groups[g], key=lambda n: _local_expert_key(n, offset))
             full = {n: _to_full(sd[n]) for n in names}

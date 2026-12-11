@@ -681,9 +681,12 @@ def get_inference_interface(args, loop, model):
                 abort_after_tokens=getattr(args, 'rl_abort_after_tokens', 0) or 0,
                 abort_trailing_tokens=getattr(args, 'rl_abort_trailing_tokens', 0) or 0,
                 abort_markers=list(getattr(args, 'rl_abort_markers', None) or ["</think>", "\\boxed"]),
-                # one DP engine per GPU worker of a server (vllm_server.sh: DP x EP, TP 1)
-                dp_ranks=int(os.environ.get('OELLM_RL_VLLM_DP_RANKS',
-                                            getattr(args, 'rl_vllm_workers_per_server', 1) or 1)),
+                # one DP engine per GPU worker of a server (vllm_server.sh: DP x EP, TP 1); the
+                # endpoint entries' worker counts (a server with fewer engines than the header's
+                # X-data-parallel-rank answers 400); mixed counts: the smallest
+                dp_ranks=int(os.environ.get('OELLM_RL_VLLM_DP_RANKS', min(
+                    w for _, w in parse_endpoints(args.rl_vllm_endpoints,
+                                                  getattr(args, 'rl_vllm_workers_per_server', 1) or 1)))),
                 affinity=os.environ.get('OELLM_RL_VLLM_AFFINITY', '1') != '0',
             )
         )

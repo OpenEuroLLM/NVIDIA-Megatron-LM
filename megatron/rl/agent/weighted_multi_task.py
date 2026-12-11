@@ -273,6 +273,9 @@ class WeightedMultiTask(
                         await balanced_rollouts.put(None)
                         generators[agent_id] = None
                         return
+                    except BaseException as exc:  # a failing sub-agent must fail the collection,
+                        await balanced_rollouts.put(exc)  # not leave the consumer waiting forever
+                        raise
 
             tasks = [
                 asyncio.create_task(get_balanced_rollouts_if_remaining(agent_id))
@@ -282,6 +285,8 @@ class WeightedMultiTask(
             try:
                 while balanced_rollouts.qsize() > 0 or not all(task.done() for task in tasks):
                     rollout = await balanced_rollouts.get()
+                    if isinstance(rollout, BaseException):
+                        raise rollout
                     if rollout is not None:
                         yield rollout
             finally:
