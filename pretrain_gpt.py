@@ -571,6 +571,7 @@ def core_gpt_dataset_config_from_args(args: Any) -> GPTDatasetConfig:
         "hybrid_context_parallel": args.hybrid_context_parallel,
         "inter_document_masking": args.dataloader_inter_document_masking,
         "add_bos": getattr(args, "dataloader_add_bos", False),
+        "loss_mask_sidecar": getattr(args, "dataloader_loss_mask_sidecar", False),
     }
 
     # add FIM args to the config

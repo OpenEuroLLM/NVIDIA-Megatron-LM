@@ -55,6 +55,7 @@ from megatron.core.utils import (
     get_torch_version,
 )
 from megatron.training import get_args, get_timers, inprocess_restart
+from megatron.training import loss_groups
 from megatron.training import packed_doc_attention as pda
 from megatron.training import nan_trace, nan_watch, pretrain, print_rank_0, set_startup_timestamps
 from megatron.training.argument_utils import (
@@ -150,6 +151,7 @@ def _read_microbatch(args, data_iterator, vp_stage=None):
     batch = {}
     if tp_rank == 0:
         batch = next(data_iterator)
+        loss_groups.push(vp_stage, batch)
         for key in BATCH_KEYS:
             batch[key] = (
                 batch[key].cuda(non_blocking=True)
@@ -245,6 +247,7 @@ def get_batch(data_iterator, vp_stage=None):
     batch = {}
     if tp_rank == 0:
         batch = next(data_iterator)
+        loss_groups.push(vp_stage, batch)
         for key in BATCH_KEYS:
             batch[key] = (
                 batch[key].cuda(non_blocking=True)
@@ -329,7 +332,10 @@ def _build_cached_logits_loss_func(
 
 
 def loss_func(
-    loss_mask: torch.Tensor, output_tensor: torch.Tensor, model: Optional[HybridModel] = None
+    loss_mask: torch.Tensor,
+    output_tensor: torch.Tensor,
+    model: Optional[HybridModel] = None,
+    sample_groups: Optional[torch.Tensor] = None,
 ):
     """Loss function.
 
@@ -362,8 +368,15 @@ def loss_func(
         loss_mask = loss_mask.view(-1).float()
         loss = torch.sum(losses * loss_mask)
 
-        num_tokens = loss_mask.sum().clone().detach().to(torch.int)
+        # OELLM: tokens with a nonzero loss weight (= loss_mask.sum() for a 0/1 mask). Graded
+        # per-token weights (--dataloader-loss-mask-sidecar) scale a token's share of the
+        # micro-batch mean instead of being renormalized away.
+        num_tokens = (loss_mask != 0).sum().clone().detach().to(torch.int)
         report = {'lm loss': torch.cat([loss.clone().detach().view(1), num_tokens.view(1)])}
+        if loss_groups.enabled() and getattr(model, "training", True):
+            if sample_groups is None:  # keep the report keys equal across micro-batches
+                sample_groups = torch.full((args.micro_batch_size,), -1, dtype=torch.long)
+            report.update(loss_groups.report(losses, loss_mask, sample_groups))
 
     # Check individual rank losses are not NaN prior to DP all-reduce.
     rerun_state_machine = get_rerun_state_machine()
@@ -475,6 +488,7 @@ def forward_step(data_iterator, model: HybridModel, return_schedule_plan: bool =
             position_ids,
             tokens,
         ) = get_batch(data_iterator, vp_stage)
+    sample_groups = loss_groups.pop(vp_stage)
 
     packed_seq_params = None
     if cu_seqlens is not None:
@@ -529,7 +543,9 @@ def forward_step(data_iterator, model: HybridModel, return_schedule_plan: bool =
                 packed_seq_params=packed_seq_params,
                 loss_mask=loss_mask,
             )
-            return schedule_plan, partial(loss_func, loss_mask, model=model)
+            return schedule_plan, partial(
+                loss_func, loss_mask, model=model, sample_groups=sample_groups
+            )
         output_tensor = model(
             tokens,
             position_ids,
@@ -542,7 +558,7 @@ def forward_step(data_iterator, model: HybridModel, return_schedule_plan: bool =
         _eval_token_dump(tokens, labels, loss_mask, cu_seqlens, output_tensor)
 
     # [ModelOpt]: model is needed to access ModelOpt distillation losses
-    return output_tensor, partial(loss_func, loss_mask, model=model)
+    return output_tensor, partial(loss_func, loss_mask, model=model, sample_groups=sample_groups)
 
 
 def is_dataset_built_on_rank(vp_stage=None, is_packed_sequence=False):
@@ -609,6 +625,7 @@ def core_gpt_dataset_config_from_args(args: Any) -> GPTDatasetConfig:
         inter_document_masking=args.dataloader_inter_document_masking,
         add_bos=getattr(args, "dataloader_add_bos", False),
         document_segment_length=getattr(args, "dataloader_document_segment_length", None),
+        loss_mask_sidecar=getattr(args, "dataloader_loss_mask_sidecar", False),
     )
 
 
@@ -644,6 +661,10 @@ def train_valid_test_datasets_provider(train_val_test_num_samples, vp_stage=None
         ).build()
 
     train_ds = wrap_with_packing_plans(train_ds, args)
+    groups = loss_groups.bind_datasets(train_ds)
+    if groups is not None:
+        print_rank_0("> --log-loss-groups: " + ", ".join(
+            f"{name} = {sum(g == i for g in groups)} datasets" for i, name in enumerate(loss_groups.names())))
 
     print_rank_0("> finished creating GPT datasets ...")
 

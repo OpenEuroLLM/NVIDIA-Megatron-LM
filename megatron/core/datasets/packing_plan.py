@@ -139,6 +139,31 @@ class PackingPlanDataset(torch.utils.data.Dataset):
             lengths = [int(ln.sum())]
         return text, lengths, int(ds[0])
 
+    def plan_weights(self, plan: PackingPlan, slot: int):
+        """OELLM: per-token loss weights of the plan sequence at ``slot`` when one of its segments
+        comes from a dataset with a loss-mask sidecar (loss_mask_sidecar.py), else None. Segments of
+        plain datasets weigh 1; a masked segment that starts inside its document weighs 0 (as
+        GPTDataset._sample_weights)."""
+        s = int(plan.slot_seq[slot])
+        a, b = int(plan.seq_ptr[s]), int(plan.seq_ptr[s + 1])
+        ds = numpy.asarray(plan.seg_ds[a:b])
+        if not any(getattr(self._gpt[int(d)], "_loss_weights", None) is not None for d in set(ds.tolist())):
+            return None
+        doc = numpy.asarray(plan.seg_doc[a:b])
+        off = numpy.asarray(plan.seg_off[a:b])
+        ln = numpy.asarray(plan.seg_len[a:b])
+        out = []
+        for d, c, o, n in zip(ds, doc, off, ln):
+            gpt = self._gpt[int(d)]
+            lw = getattr(gpt, "_loss_weights", None)
+            if lw is None:
+                out.append(numpy.ones(int(n), dtype=numpy.float32))
+            elif int(o) > 0 and lw.drop_continued:
+                out.append(numpy.zeros(int(n), dtype=numpy.float32))
+            else:
+                out.append(gpt._get_document_weights(int(c), offset=int(o), length=int(n)))
+        return numpy.concatenate(out)
+
     def __getitem__(self, idx: Optional[int]) -> Dict[str, torch.Tensor]:
         hit = None if idx is None else self.plan_slot(int(idx))
         if hit is None:
@@ -147,7 +172,9 @@ class PackingPlanDataset(torch.utils.data.Dataset):
         gpt = self._gpt[ds]
         assert len(text) == gpt.config.sequence_length + gpt.config.add_extra_token_to_sequence, (
             f"plan sequence for sample {idx}: {len(text)} tokens")
-        sample = gpt._sample_from_text(text, lengths, padding=False)
+        sample = gpt._sample_from_text(
+            text, lengths, padding=False, token_weights=self.plan_weights(*hit)
+        )
         if hasattr(self.dataset, "datasets"):
             return {"dataset_id": ds, **sample}
         return sample

@@ -1,0 +1,111 @@
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+"""OELLM --log-loss-groups NAME=REGEX ...: the training loss per group of blend datasets.
+
+Every training sample of a BlendedDataset comes from one of its datasets (``dataset_id`` in the
+sample dict; a packing-plan sequence reports the dataset of its first segment). A group is the set
+of blend datasets whose path matches its regex (first matching group wins; unmatched datasets are
+only in the plain ``lm loss``). Per micro-batch, loss_func adds ``lm loss [NAME]`` = [masked loss
+sum, unmasked tokens] of the group's samples to its report, which training.py reduces like ``lm
+loss`` (token-weighted over the global batch). A group with no tokens in an iteration logs NaN.
+
+Plumbing: the reading rank pushes each micro-batch's dataset ids when it reads it (_read_microbatch
+/ get_batch, also the packed-doc-attention prefetch), forward_step pops them in the same order and
+binds them to loss_func. Groups are reported in training mode only (validation has its own per-set
+losses), always with the same keys; a micro-batch without dataset_id (a single-dataset training set)
+counts in no group. Needs tensor-parallel size 1 for the groups to reach the logging rank (only TP
+rank 0 reads the data).
+"""
+
+import re
+from collections import defaultdict, deque
+from typing import Dict, List, Optional
+
+import torch
+
+_names: List[str] = []
+_patterns: List = []
+_ds_group: Optional[torch.Tensor] = None  # blend dataset index -> group (-1: none), on CPU
+_fifo: Dict = defaultdict(lambda: deque(maxlen=4096))
+_configured = False
+
+
+def configure(specs: Optional[List[str]]) -> None:
+    global _names, _patterns, _configured
+    _names, _patterns, _configured = [], [], True
+    for spec in specs or []:
+        name, sep, regex = spec.partition("=")
+        assert sep and name and regex, f"--log-loss-groups entry {spec!r}: expected NAME=REGEX"
+        _names.append(name)
+        _patterns.append(re.compile(regex))
+
+
+def enabled() -> bool:
+    if not _configured:  # every rank configures from the args, whether or not it builds datasets
+        try:
+            from megatron.training.global_vars import get_args
+
+            configure(getattr(get_args(), "log_loss_groups", None))
+        except Exception:  # args not initialized (unit tests): stay off until configure()
+            return False
+    return bool(_names)
+
+
+def names() -> List[str]:
+    return list(_names)
+
+
+def bind_datasets(train_ds) -> Optional[List[int]]:
+    """Map the training blend's datasets to groups (call after the datasets are built)."""
+    global _ds_group
+    if not enabled() or train_ds is None:
+        return None
+    ds = train_ds
+    while hasattr(ds, "dataset") and not hasattr(ds, "datasets"):  # PackingPlanDataset wraps the blend
+        ds = ds.dataset
+    members = list(getattr(ds, "datasets", None) or [ds])
+    groups = []
+    for m in members:
+        path = getattr(m, "dataset_path", None) or ""
+        g = next((i for i, p in enumerate(_patterns) if p.search(path)), -1)
+        groups.append(g)
+    _ds_group = torch.tensor(groups, dtype=torch.long)
+    return groups
+
+
+def push(vp_stage, batch) -> None:
+    """At read time (tp rank 0): remember this micro-batch's dataset ids (or None)."""
+    if not enabled():
+        return
+    did = batch.get("dataset_id") if isinstance(batch, dict) else None
+    _fifo[vp_stage].append(None if did is None else torch.as_tensor(did).detach().view(-1).cpu())
+
+
+def pop(vp_stage):
+    """In forward_step after get_batch: the group ids of the micro-batch's samples, or None."""
+    if not enabled():
+        return None
+    q = _fifo[vp_stage]
+    if not q:
+        return None
+    did = q.popleft()
+    if did is None or _ds_group is None:
+        return None
+    return _ds_group[did.clamp(min=0, max=len(_ds_group) - 1)]
+
+
+def report(losses: torch.Tensor, loss_mask: torch.Tensor, sample_groups) -> Dict[str, torch.Tensor]:
+    """{'lm loss [NAME]': [loss sum, unmasked tokens]} of this micro-batch per group; ``losses``
+    and ``loss_mask`` are flat over the micro-batch's samples (equal lengths)."""
+    if sample_groups is None or not enabled():
+        return {}
+    n = sample_groups.numel()
+    per_sample_loss = (losses * loss_mask).view(n, -1).sum(dim=1)
+    per_sample_tok = (loss_mask != 0).view(n, -1).sum(dim=1).float()
+    g = sample_groups.to(losses.device)
+    out = {}
+    for i, name in enumerate(_names):
+        sel = (g == i).float()
+        out[f"lm loss [{name}]"] = torch.stack(
+            [(per_sample_loss * sel).sum(), (per_sample_tok * sel).sum()]
+        ).detach()
+    return out

@@ -4219,6 +4219,16 @@ def _add_data_args(parser):
     group.add_argument('--dataloader-add-bos', action='store_true',
                        help='Prepend the tokenizer BOS token to every document at load time '
                        '(the tokenized data carries only an EOD at each document end).')
+    group.add_argument('--dataloader-loss-mask-sidecar', action='store_true',
+                       help='OELLM: multiply the loss mask by per-token loss weights read from '
+                       '<prefix>.lossmask (+ .lossmask.json) wherever a dataset of the blend has that '
+                       'sidecar (megatron/core/datasets/loss_mask_sidecar.py): masked chat documents '
+                       '(assistant-only loss) blended with plain documents. Other datasets unchanged.')
+    group.add_argument('--log-loss-groups', nargs='+', type=str, default=None,
+                       metavar='NAME=REGEX',
+                       help='OELLM: also log the training loss per group of blend datasets as '
+                       '"lm loss [NAME]"; a dataset belongs to the first group whose regex matches '
+                       'its path (megatron/training/loss_groups.py; tensor-parallel size 1).')
     group.add_argument('--dataloader-inter-document-masking', action='store_true',
                        help='Return cu_seqlens marking document boundaries '
                        'within each sample so that attention is restricted '

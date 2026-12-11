@@ -102,6 +102,12 @@ class GPTDatasetConfig(BlendedMegatronDatasetConfig):
     multiple of this many tokens, so a k x N-token sample is exactly k contiguous N-token samples
     packed into one micro-batch (context length N)."""
 
+    loss_mask_sidecar: bool = False
+    """OELLM: multiply the loss mask by per-token loss weights read from ``<prefix>.lossmask`` (+
+    ``.lossmask.json``) wherever a dataset has that sidecar (loss_mask_sidecar.py): masked chat
+    documents (assistant-only loss) blended with plain documents. Datasets without a sidecar are
+    unchanged; not part of the cache key."""
+
     def __post_init__(self) -> None:
         """Do asserts and set fields post init"""
         super().__post_init__()
@@ -167,6 +173,9 @@ class GPTDataset(MegatronDataset):
             self.unique_description_hash = hashlib.md5(
                 self.unique_description.encode("utf-8"), usedforsecurity=False
             ).hexdigest()
+        self._loss_weights = None
+        if getattr(self.config, "loss_mask_sidecar", False) and dataset_path:
+            self._loss_weights = _open_loss_weights(dataset_path, self.dataset, self._bos)
         self.masks_and_position_ids_are_cacheable = not any(
             [
                 self.config.reset_position_ids,
@@ -281,14 +290,25 @@ class GPTDataset(MegatronDataset):
             text, _, document_lengths = self._query_document_sample_shuffle_indices(0)
         else:
             text, _, document_lengths = self._query_document_sample_shuffle_indices(idx)
-        return self._sample_from_text(text, document_lengths, padding=idx is None)
+        weights = None
+        if self._loss_weights is not None and idx is not None:
+            weights = self._sample_weights(idx)
+        return self._sample_from_text(
+            text, document_lengths, padding=idx is None, token_weights=weights
+        )
 
     def _sample_from_text(
-        self, text: numpy.ndarray, document_lengths: list, padding: bool = False
+        self,
+        text: numpy.ndarray,
+        document_lengths: list,
+        padding: bool = False,
+        token_weights: Optional[numpy.ndarray] = None,
     ) -> Dict[str, torch.Tensor]:
         """The sample dict of ``sequence_length + add_extra_token_to_sequence`` tokens whose document
         parts have ``document_lengths`` (summing to len(text)); ``padding``: a batch padding sample
-        (loss masked). Also used by packing_plan.PackingPlanDataset for precomputed sequences."""
+        (loss masked). Also used by packing_plan.PackingPlanDataset for precomputed sequences.
+        ``token_weights`` (OELLM, len(text)): the loss weight of predicting each token of ``text``
+        (loss_mask_sidecar.py); the label at position i is text[i + 1], so it takes weight i + 1."""
         document_lengths = list(document_lengths)
         text = torch.from_numpy(numpy.asarray(text)).long()
         if self.config.add_extra_token_to_sequence:
@@ -327,6 +347,16 @@ class GPTDataset(MegatronDataset):
         # For padded sequences, ensure the embedding layer can map the token ID
         tokens[tokens == self._pad_token_id] = 0
         labels[labels == self._pad_token_id] = 0
+
+        if token_weights is not None:
+            w = torch.from_numpy(numpy.asarray(token_weights, dtype=numpy.float32))
+            assert w.numel() == text.numel(), f"{w.numel()} token weights for {text.numel()} tokens"
+            if self.config.add_extra_token_to_sequence:
+                w = w[1:]
+            else:
+                w = torch.roll(w, shifts=-1, dims=0)
+                w[-1] = 0.0
+            loss_mask = loss_mask * w
 
         # Batch padding sequence so we mask the loss
         if padding:
@@ -426,18 +456,8 @@ class GPTDataset(MegatronDataset):
         inner = self.dataset.get(doc, offset=0, length=None if length is None else length - 1)
         return numpy.concatenate([numpy.array([self._bos], dtype=inner.dtype), inner])
 
-    def _query_document_sample_shuffle_indices(
-        self, idx: int
-    ) -> Tuple[numpy.ndarray, numpy.ndarray, list]:
-        """Get the text (token ids) and document ids for a given index
-
-        Args:
-            idx (int): The index into the dataset
-
-        Returns:
-            Tuple[numpy.ndarray, numpy.ndarray, list]: The text ids, document ids,
-                and per-document token counts (before any padding).
-        """
+    def _sample_parts(self, idx: int) -> Tuple[list, list]:
+        """(document ids, [(document, offset, length or None = to its end)]) of sample ``idx``."""
         if self.shuffle_index is None:
             # NOTE(asolergi-nv): Lazy memmap the indexes
             self.shuffle_index = safe_numpy_load(
@@ -458,40 +478,79 @@ class GPTDataset(MegatronDataset):
         doc_index_end, doc_index_end_offset = self.sample_index[idx + 1]
 
         document_ids = []
-        sample_parts = []
-
-        # Sample spans a single document
+        parts = []
         if doc_index_beg == doc_index_end:
-            # Add the document id
+            # Sample spans a single document
             document_ids.append(self.document_index[doc_index_beg])
-
-            # Add the entire sample
-            sample_parts.append(
-                self._get_document(
-                    self.document_index[doc_index_beg],
-                    offset=int(doc_index_beg_offset),
-                    length=doc_index_end_offset
+            parts.append((
+                self.document_index[doc_index_beg],
+                int(doc_index_beg_offset),
+                int(
+                    doc_index_end_offset
                     - doc_index_beg_offset
-                    + self.config.add_extra_token_to_sequence,
-                )
-            )
-
-        # Sample spans multiple documents
+                    + self.config.add_extra_token_to_sequence
+                ),
+            ))
         else:
+            # Sample spans multiple documents
             for i in range(doc_index_beg, doc_index_end + 1):
-                # Add the document id
                 document_ids.append(self.document_index[i])
-
-                # Add the sample part
                 offset = 0 if i > doc_index_beg else doc_index_beg_offset
                 length = (
                     None
                     if i < doc_index_end
-                    else doc_index_end_offset + self.config.add_extra_token_to_sequence
+                    else int(doc_index_end_offset + self.config.add_extra_token_to_sequence)
                 )
-                sample_parts.append(
-                    self._get_document(self.document_index[i], offset=int(offset), length=length)
-                )
+                parts.append((self.document_index[i], int(offset), length))
+        return document_ids, parts
+
+    def _get_document_weights(self, doc: int, offset: int = 0, length: Optional[int] = None):
+        """OELLM: loss weights of ``_get_document(doc, offset, length)`` (the BOS added by add_bos
+        weighs 0)."""
+        lw = self._loss_weights
+        n = int(self.dataset.sequence_lengths[doc])
+        if self._bos is None:
+            return lw.get(doc, offset, length, doc_length=n)
+        if offset > 0:
+            return lw.get(doc, offset - 1, length, doc_length=n)
+        if length is not None and length <= 1:
+            return numpy.zeros(max(length, 0), dtype=numpy.float32)
+        inner = lw.get(doc, 0, None if length is None else length - 1, doc_length=n)
+        return numpy.concatenate([numpy.zeros(1, dtype=numpy.float32), inner])
+
+    def _sample_weights(self, idx: int) -> numpy.ndarray:
+        """OELLM: per-token loss weights of sample ``idx`` (aligned with its text, padding 0). A
+        document part that starts inside its document (cut at the previous sample's end) weighs 0
+        when the sidecar says drop_continued: a chat turn is never trained without its prompt."""
+        _, parts = self._sample_parts(idx)
+        out = []
+        for doc, offset, length in parts:
+            w = self._get_document_weights(doc, offset=offset, length=length)
+            if offset > 0 and self._loss_weights.drop_continued:
+                w = numpy.zeros_like(w)
+            out.append(w)
+        n = self.config.sequence_length + self.config.add_extra_token_to_sequence
+        total = sum(len(w) for w in out)
+        if total < n:
+            out.append(numpy.zeros(n - total, dtype=numpy.float32))
+        return numpy.concatenate(out).astype(numpy.float32, copy=False)
+
+    def _query_document_sample_shuffle_indices(
+        self, idx: int
+    ) -> Tuple[numpy.ndarray, numpy.ndarray, list]:
+        """Get the text (token ids) and document ids for a given index
+
+        Args:
+            idx (int): The index into the dataset
+
+        Returns:
+            Tuple[numpy.ndarray, numpy.ndarray, list]: The text ids, document ids,
+                and per-document token counts (before any padding).
+        """
+        document_ids, parts = self._sample_parts(idx)
+        sample_parts = [
+            self._get_document(doc, offset=offset, length=length) for doc, offset, length in parts
+        ]
         assert len(document_ids) == len(
             sample_parts
         ), f"len(document_ids) ({len(document_ids)}) != len(sample_parts) ({len(sample_parts)})"
@@ -793,6 +852,28 @@ class GPTDataset(MegatronDataset):
                 num_epochs += 1
                 num_tokens += num_tokens_per_epoch
         return num_epochs
+
+
+def _open_loss_weights(dataset_path: str, indexed_dataset, bos):
+    """OELLM: the LossMaskSidecar of ``dataset_path``, or None when it has none."""
+    from megatron.core.datasets.loss_mask_sidecar import LossMaskSidecar, has_sidecar
+
+    if is_object_storage_path(dataset_path) or not has_sidecar(dataset_path):
+        return None
+    index = indexed_dataset.index
+    # the whole .bin, not the documents this .idx lists: a view (.idx subset, .bin + sidecar linked)
+    # keeps the original byte offsets
+    num_tokens = os.path.getsize(dataset_path + ".bin") // index.dtype_size
+    lw = LossMaskSidecar(dataset_path, index.sequence_pointers, index.dtype_size, num_tokens)
+    assert not (bos is not None and lw.bos_stored), (
+        f"{dataset_path}: the documents already start with BOS (bos_stored) and --dataloader-add-bos "
+        "adds another one: rebuild without BOS, or drop the flag"
+    )
+    if bos is None and not lw.bos_stored:
+        logger.warning("%s: masked documents without BOS (no --dataloader-add-bos)", dataset_path)
+    log_single_rank(logger, logging.INFO, f"loss-mask sidecar: {dataset_path} "
+                    f"({lw.meta.get('num_docs')} documents, weights {lw.weights.tolist()})")
+    return lw
 
 
 def _build_document_index(
