@@ -1,0 +1,529 @@
+"""Weight fake quantization in the llama.cpp block formats and plain INT4, for quantization-aware
+training (QAT) of the weights users run at Q4 (llama.cpp Q4_K_M GGUFs).
+
+Formats (blocks run along the last dimension, the GEMM's K, as llama.cpp stores rows):
+
+- ``q4_k``: llama.cpp Q4_K, ``quantize_row_q4_K_ref`` (no importance matrix): super-blocks of 256 = 8
+  sub-blocks of 32, each with its own scale and min found by ``make_qkx2_quants`` (weighted least squares
+  over 21 candidate grids), scales / mins quantized to 6 bits against the super-block's fp16 ``d`` /
+  ``dmin``: ``y = d * sc * q - dmin * m``, q in [0, 15]. 4.5 bits per weight.
+- ``q6_k``: llama.cpp Q6_K (``make_qx_quants`` over 16-element sub-blocks, int8 scales, fp16 ``d``).
+- ``q4_0`` / ``q5_0`` / ``q8_0``: the 32-element llama.cpp formats (fp16 scale from the signed absmax).
+- ``sym<g>``: symmetric INT4 RTN, one fp32 scale ``amax / 7`` per ``g`` elements, levels [-7, 7]
+  (the format of megatron_fsdp/int4_param_gather.py and the W4A16 int4 kernels, g = 128).
+- ``asym<g>``: asymmetric INT4 RTN, per ``g`` elements fp32 ``scale = (max - min) / 15`` and ``min``.
+
+``fake_quant(w, fmt)`` returns the dequantized weights in ``w``'s dtype (the torch references,
+which track the C code operation by operation; they differ from ggml only where C's sequential fp32 sums
+and contractions round differently, ~1e-5 of the elements). ``fake_quant_(w, fmt)`` writes them in place
+(Triton for ``q4_k`` on CUDA).
+
+QAT (``--qat-format``): Megatron-FSDP applies the fake quantization to the target weights right after
+every parameter all-gather (megatron_fsdp/param_and_grad_buffer.py), in place in the gathered bucket and on
+the all-gather stream, so forward and backward GEMMs see the quantized weights, the gradient lands on the
+fp32 main weights unchanged (straight-through estimator), and the main weights / optimizer (MuOwn, Adam),
+checkpoints and HF exports stay normal high-precision weights. Buckets that are not sharded (a DP-shard
+group of one) are quantized in place once per optimizer step, after the main -> model weight copy.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+from typing import Dict, List, Optional
+
+import torch
+
+try:
+    import triton
+    import triton.language as tl
+
+    HAVE_TRITON = True
+except ImportError:  # pragma: no cover
+    HAVE_TRITON = False
+
+QK_K = 256
+GROUP_MAX_EPS = 1e-15
+
+# --------------------------------------------------------------------------- torch references
+
+
+def _rint(x: torch.Tensor) -> torch.Tensor:
+    """ggml nearest_int: round half to even (the 1.5 * 2^23 trick), as torch.round."""
+    return torch.round(x)
+
+
+def _fp16(x: torch.Tensor) -> torch.Tensor:
+    """GGML_FP32_TO_FP16 then back (round to nearest even; overflow -> inf as the C conversion)."""
+    return x.to(torch.float16).to(torch.float32)
+
+
+def _first_signed_absmax(xb: torch.Tensor) -> torch.Tensor:
+    """The value with the largest |x| per row of ``xb`` (the first one on ties, as the C loops)."""
+    idx = xb.abs().argmax(dim=-1, keepdim=True)
+    return xb.gather(-1, idx)
+
+
+def _make_qkx2(x: torch.Tensor, w: torch.Tensor, nmax: int, rmin: float, rdelta: float, nstep: int):
+    """make_qkx2_quants over the rows of ``x`` [..., n] with weights ``w``: (scale, the_min = -min)."""
+    f32 = torch.float32
+    mn = x.amin(dim=-1).clamp(max=0.0)
+    mx = x.amax(dim=-1)
+    sum_w = w.sum(-1)
+    sum_x = (w * x).sum(-1)
+    deg = mx == mn
+    rng = torch.where(deg, torch.ones_like(mx), mx - mn)
+    iscale = nmax / rng
+    scale = 1.0 / iscale
+    xm = x - mn[..., None]
+    lv = _rint(iscale[..., None] * xm).clamp_(0, nmax)
+    best_err = (w * (scale[..., None] * lv + mn[..., None] - x) ** 2).sum(-1)
+    best_scale, best_min = scale, mn
+    for i in range(nstep + 1):
+        # as the C loop: the grid of every candidate starts at the current best min (updated in place)
+        num = torch.tensor(rmin, dtype=f32) + torch.tensor(rdelta, dtype=f32) * i + nmax
+        isc = num.to(x.device) / torch.where(deg, torch.ones_like(mx), mx - best_min)
+        lv = _rint(isc[..., None] * (x - best_min[..., None])).clamp_(0, nmax)
+        wl = w * lv
+        sum_l = wl.sum(-1)
+        sum_l2 = (wl * lv).sum(-1)
+        sum_xl = (wl * x).sum(-1)
+        den = sum_w * sum_l2 - sum_l * sum_l
+        this_scale = (sum_w * sum_xl - sum_x * sum_l) / den
+        this_min = (sum_l2 * sum_x - sum_l * sum_xl) / den
+        pos = this_min > 0
+        this_min = torch.where(pos, torch.zeros_like(this_min), this_min)
+        this_scale = torch.where(pos, sum_xl / sum_l2, this_scale)
+        cur = (w * (this_scale[..., None] * lv + this_min[..., None] - x) ** 2).sum(-1)
+        upd = (den > 0) & (cur < best_err)
+        best_err = torch.where(upd, cur, best_err)
+        best_scale = torch.where(upd, this_scale, best_scale)
+        best_min = torch.where(upd, this_min, best_min)
+    zero = torch.zeros_like(best_scale)
+    return torch.where(deg, zero, best_scale), torch.where(deg, -mn, -best_min)
+
+
+def _q4_k_rows(x: torch.Tensor) -> torch.Tensor:
+    """Q4_K round trip of fp32 ``x`` [n, 256 k] (quantize_row_q4_K_ref + dequantize_row_q4_K)."""
+    xb = x.reshape(-1, QK_K // 32, 32)
+    av = torch.sqrt((xb * xb).sum(-1, keepdim=True) / 32)
+    w = av + xb.abs()
+    scales, mins = _make_qkx2(xb, w, 15, -1.0, 0.1, 20)  # [nsb, 8]
+    max_scale = scales.amax(-1, keepdim=True).clamp(min=0.0)
+    max_min = mins.amax(-1, keepdim=True).clamp(min=0.0)
+    inv_scale = torch.where(max_scale > 0, 63.0 / max_scale, torch.zeros_like(max_scale))
+    inv_min = torch.where(max_min > 0, 63.0 / max_min, torch.zeros_like(max_min))
+    ls = _rint(inv_scale * scales).clamp(max=63.0)
+    lm = _rint(inv_min * mins).clamp(max=63.0)
+    d = _fp16(max_scale / 63.0)
+    dmin = _fp16(max_min / 63.0)
+    d1 = (d * ls)[..., None]
+    m1 = (dmin * lm)[..., None]
+    nz = d1 != 0
+    q = _rint((xb + m1) / torch.where(nz, d1, torch.ones_like(d1))).clamp_(0, 15)
+    y = torch.where(nz, d1 * q - m1, -m1.expand_as(xb))
+    return y.reshape(x.shape)
+
+
+def _make_qx(x: torch.Tensor, nmax: int):
+    """make_qx_quants(n, nmax, x, L, rmse_type=1, NULL) over the rows of ``x``: the scale."""
+    mx = _first_signed_absmax(x).squeeze(-1)
+    small = mx.abs() < GROUP_MAX_EPS
+    safe = torch.where(small, torch.ones_like(mx), mx)
+    w = x * x
+
+    def stats(iscale):
+        lv = _rint(iscale[..., None] * x).clamp_(-nmax, nmax - 1)
+        wl = w * lv
+        return (wl * x).sum(-1), (wl * lv).sum(-1)
+
+    sumlx, suml2 = stats(-nmax / safe)
+    scale = torch.where(suml2 != 0, sumlx / suml2, torch.zeros_like(sumlx))
+    best = scale * sumlx
+    for i in range(-9, 10):
+        if i == 0:
+            continue
+        num = torch.tensor(nmax, dtype=torch.float32) + torch.tensor(0.1, dtype=torch.float32) * i
+        sumlx, suml2 = stats(-num.to(x.device) / safe)
+        upd = (suml2 > 0) & (sumlx * sumlx > best * suml2)
+        new_scale = sumlx / torch.where(suml2 > 0, suml2, torch.ones_like(suml2))
+        scale = torch.where(upd, new_scale, scale)
+        best = torch.where(upd, new_scale * sumlx, best)
+    return torch.where(small, torch.zeros_like(scale), scale)
+
+
+def _q6_k_rows(x: torch.Tensor) -> torch.Tensor:
+    """Q6_K round trip of fp32 ``x`` [n, 256 k] (quantize_row_q6_K_ref + dequantize_row_q6_K)."""
+    xb = x.reshape(-1, QK_K // 16, 16)
+    scales = _make_qx(xb, 32)  # [nsb, 16]
+    max_scale = _first_signed_absmax(scales)  # [nsb, 1]
+    zero_blk = max_scale.abs() < GROUP_MAX_EPS
+    iscale = -128.0 / torch.where(zero_blk, torch.ones_like(max_scale), max_scale)
+    d = _fp16(1.0 / iscale)
+    sc = _rint(iscale * scales).clamp(max=127.0)
+    d1 = (d * sc)[..., None]
+    nz = d1 != 0
+    q = _rint(xb / torch.where(nz, d1, torch.ones_like(d1))).clamp_(-32, 31)
+    y = torch.where(nz, d1 * q, torch.zeros_like(xb))
+    y = torch.where(zero_blk[..., None], torch.zeros_like(y), y)
+    return y.reshape(x.shape)
+
+
+def _q_n_0_rows(x: torch.Tensor, half: int) -> torch.Tensor:
+    """Q4_0 (half = 8) / Q5_0 (half = 16) round trip over 32-element blocks."""
+    xb = x.reshape(-1, 32)
+    mx = _first_signed_absmax(xb)
+    d = mx / -half
+    idd = torch.where(d != 0, 1.0 / torch.where(d != 0, d, torch.ones_like(d)), torch.zeros_like(d))
+    q = torch.floor(xb * idd + (half + 0.5)).clamp_(max=2 * half - 1)  # (int8)(x + 8.5f): x + 8.5 > 0
+    return ((q - half) * _fp16(d)).reshape(x.shape)
+
+
+def _q8_0_rows(x: torch.Tensor) -> torch.Tensor:
+    xb = x.reshape(-1, 32)
+    amax = xb.abs().amax(-1, keepdim=True)
+    d = amax / 127.0
+    idd = torch.where(d != 0, 1.0 / torch.where(d != 0, d, torch.ones_like(d)), torch.zeros_like(d))
+    v = xb * idd
+    q = torch.sign(v) * torch.floor(v.abs() + 0.5)  # roundf: half away from zero
+    return (q * _fp16(d)).reshape(x.shape)
+
+
+def _sym_rows(x: torch.Tensor, g: int) -> torch.Tensor:
+    xb = x.reshape(-1, g)
+    amax = xb.abs().amax(-1, keepdim=True)
+    scale = torch.where(amax > 0, amax / 7.0, torch.ones_like(amax))
+    return (_rint(xb / scale).clamp_(-7, 7) * scale).reshape(x.shape)
+
+
+def _asym_rows(x: torch.Tensor, g: int) -> torch.Tensor:
+    xb = x.reshape(-1, g)
+    mn, mx = xb.amin(-1, keepdim=True), xb.amax(-1, keepdim=True)
+    scale = torch.where(mx > mn, (mx - mn) / 15.0, torch.ones_like(mx))
+    return (_rint((xb - mn) / scale).clamp_(0, 15) * scale + mn).reshape(x.shape)
+
+
+def block_size(fmt: str) -> int:
+    """The number of contiguous elements along K one block of ``fmt`` covers."""
+    if fmt in ("q4_k", "q6_k"):
+        return QK_K
+    if fmt in ("q4_0", "q5_0", "q8_0"):
+        return 32
+    m = re.fullmatch(r"(sym|asym)(\d+)", fmt)
+    if m:
+        return int(m.group(2))
+    raise ValueError(f"unknown fake-quant format {fmt!r}")
+
+
+def bits_per_weight(fmt: str) -> float:
+    """Storage bits per weight (incl. scales) of ``fmt``."""
+    fixed = {"q4_k": 4.5, "q6_k": 6.5625, "q4_0": 4.5, "q5_0": 5.5, "q8_0": 8.5}
+    if fmt in fixed:
+        return fixed[fmt]
+    kind, g = re.fullmatch(r"(sym|asym)(\d+)", fmt).groups()
+    return 4 + (32 if kind == "sym" else 64) / int(g)
+
+
+def fake_quant(w: torch.Tensor, fmt: str, chunk_rows: int = 1 << 14) -> torch.Tensor:
+    """``w`` [..., K] after a round trip through ``fmt`` (blocks along K), in ``w``'s dtype; the torch
+    reference (fp32 math, processed in chunks of rows to bound the temporaries)."""
+    if fmt in (None, "", "none", "bf16"):
+        return w
+    k = w.shape[-1]
+    bs = block_size(fmt)
+    if k % bs:
+        raise ValueError(f"{fmt}: the last dimension {k} is not a multiple of {bs}")
+    m = re.fullmatch(r"(sym|asym)(\d+)", fmt)
+    fn = {
+        "q4_k": _q4_k_rows,
+        "q6_k": _q6_k_rows,
+        "q4_0": lambda x: _q_n_0_rows(x, 8),
+        "q5_0": lambda x: _q_n_0_rows(x, 16),
+        "q8_0": _q8_0_rows,
+    }.get(fmt)
+    if fn is None:
+        g = int(m.group(2))
+        fn = (lambda x: _sym_rows(x, g)) if m.group(1) == "sym" else (lambda x: _asym_rows(x, g))
+    flat = w.reshape(-1, k)
+    out = torch.empty_like(flat)
+    for s in range(0, flat.shape[0], chunk_rows):
+        out[s : s + chunk_rows] = fn(flat[s : s + chunk_rows].float()).to(w.dtype)
+    return out.view(w.shape)
+
+
+# --------------------------------------------------------------------------- Triton Q4_K
+
+if HAVE_TRITON:
+    try:  # Triton >= 3.0
+        from triton.language.extra.cuda.libdevice import rint as _tl_rint
+    except ImportError:  # pragma: no cover
+        try:
+            from triton.language.extra.libdevice import rint as _tl_rint
+        except ImportError:
+            _tl_rint = tl.math.rint
+
+    @triton.jit
+    def _q4_k_kernel(x_ptr, off_ptr, num_ptr, n_sb, SB: tl.constexpr):
+        """In-place Q4_K round trip of ``n_sb`` super-blocks at element offsets ``off_ptr[i]`` of
+        ``x_ptr`` (bf16 / fp32); ``num_ptr`` the 21 fp32 grid numerators ``-1 + 0.1 i + 15``."""
+        R: tl.constexpr = SB * 8
+        pid = tl.program_id(0)
+        rows = tl.arange(0, R)
+        cols = tl.arange(0, 32)
+        sb = pid * SB + rows // 8
+        rmask = sb < n_sb
+        base = tl.load(off_ptr + sb, mask=rmask, other=0)
+        ptrs = x_ptr + base[:, None] + (rows % 8)[:, None] * 32 + cols[None, :]
+        mask = rmask[:, None]
+        x = tl.load(ptrs, mask=mask, other=0.0).to(tl.float32)
+        av = tl.sqrt(tl.sum(x * x, axis=1) / 32.0)
+        w = av[:, None] + tl.abs(x)
+        mn = tl.minimum(tl.min(x, axis=1), 0.0)
+        mx = tl.max(x, axis=1)
+        sum_w = tl.sum(w, axis=1)
+        sum_x = tl.sum(w * x, axis=1)
+        deg = mx == mn
+        rng = tl.where(deg, 1.0, mx - mn)
+        xm = x - mn[:, None]
+        iscale = 15.0 / rng
+        scale = 1.0 / iscale
+        lv = tl.minimum(tl.maximum(_tl_rint(iscale[:, None] * xm), 0.0), 15.0)
+        diff = scale[:, None] * lv + mn[:, None] - x
+        best_err = tl.sum(w * diff * diff, axis=1)
+        best_scale = scale
+        best_min = mn
+        for i in tl.static_range(21):
+            num = tl.load(num_ptr + i)
+            isc = num / tl.where(deg, 1.0, mx - best_min)  # the C loop's grid moves with the best min
+            lv = tl.minimum(tl.maximum(_tl_rint(isc[:, None] * (x - best_min[:, None])), 0.0), 15.0)
+            wl = w * lv
+            sum_l = tl.sum(wl, axis=1)
+            sum_l2 = tl.sum(wl * lv, axis=1)
+            sum_xl = tl.sum(wl * x, axis=1)
+            den = sum_w * sum_l2 - sum_l * sum_l
+            den_s = tl.where(den != 0, den, 1.0)
+            this_scale = (sum_w * sum_xl - sum_x * sum_l) / den_s
+            this_min = (sum_l2 * sum_x - sum_l * sum_xl) / den_s
+            pos = this_min > 0
+            this_min = tl.where(pos, 0.0, this_min)
+            this_scale = tl.where(pos, sum_xl / tl.where(sum_l2 != 0, sum_l2, 1.0), this_scale)
+            diff = this_scale[:, None] * lv + this_min[:, None] - x
+            cur = tl.sum(w * diff * diff, axis=1)
+            upd = (den > 0) & (cur < best_err)
+            best_err = tl.where(upd, cur, best_err)
+            best_scale = tl.where(upd, this_scale, best_scale)
+            best_min = tl.where(upd, this_min, best_min)
+        sc = tl.where(deg, 0.0, best_scale)
+        mi = tl.where(deg, -mn, -best_min)
+        max_scale = tl.maximum(tl.max(tl.reshape(sc, (SB, 8)), axis=1), 0.0)
+        max_min = tl.maximum(tl.max(tl.reshape(mi, (SB, 8)), axis=1), 0.0)
+        max_scale = tl.reshape(tl.broadcast_to(max_scale[:, None], (SB, 8)), (R,))
+        max_min = tl.reshape(tl.broadcast_to(max_min[:, None], (SB, 8)), (R,))
+        inv_scale = tl.where(max_scale > 0, 63.0 / tl.where(max_scale > 0, max_scale, 1.0), 0.0)
+        inv_min = tl.where(max_min > 0, 63.0 / tl.where(max_min > 0, max_min, 1.0), 0.0)
+        ls = tl.minimum(_tl_rint(inv_scale * sc), 63.0)
+        lm = tl.minimum(_tl_rint(inv_min * mi), 63.0)
+        d = (max_scale / 63.0).to(tl.float16).to(tl.float32)
+        dmin = (max_min / 63.0).to(tl.float16).to(tl.float32)
+        d1 = d * ls
+        m1 = dmin * lm
+        nz = d1 != 0
+        q = tl.minimum(tl.maximum(_tl_rint((x + m1[:, None]) / tl.where(nz, d1, 1.0)[:, None]), 0.0), 15.0)
+        y = tl.where(nz[:, None], d1[:, None] * q - m1[:, None], -m1[:, None] + 0.0 * x)
+        tl.store(ptrs, y.to(x_ptr.dtype.element_ty), mask=mask)
+
+
+_NUMS: Dict[torch.device, torch.Tensor] = {}
+
+
+def _q4_k_nums(device) -> torch.Tensor:
+    if device not in _NUMS:
+        f = torch.float32
+        _NUMS[device] = torch.stack(
+            [torch.tensor(-1.0, dtype=f) + torch.tensor(0.1, dtype=f) * i + 15 for i in range(21)]
+        ).to(device)
+    return _NUMS[device]
+
+
+def q4_k_inplace_offsets(buf: torch.Tensor, sb_offsets: torch.Tensor, sb_per_program: int = 4) -> None:
+    """Q4_K round trip, in place, of the 256-element super-blocks of the flat CUDA tensor ``buf`` that
+    start at the element offsets ``sb_offsets`` (int64, on ``buf``'s device): one launch for any set of
+    weights, e.g. all target parameters of an FSDP bucket."""
+    n = sb_offsets.numel()
+    if n == 0:
+        return
+    assert HAVE_TRITON and buf.is_cuda and buf.dtype in (torch.bfloat16, torch.float32, torch.float16)
+    grid = (triton.cdiv(n, sb_per_program),)
+    _q4_k_kernel[grid](buf, sb_offsets, _q4_k_nums(buf.device), n, SB=sb_per_program)
+
+
+def super_block_offsets(start: int, numel: int, device) -> torch.Tensor:
+    """Element offsets of the super-blocks of a weight occupying ``[start, start + numel)``."""
+    return torch.arange(start, start + numel, QK_K, dtype=torch.int64, device=device)
+
+
+def fake_quant_(w: torch.Tensor, fmt: str) -> torch.Tensor:
+    """In-place ``fake_quant`` (Triton Q4_K for a contiguous CUDA tensor, else the torch reference)."""
+    if fmt in (None, "", "none", "bf16"):
+        return w
+    if fmt == "q4_k" and HAVE_TRITON and w.is_cuda and w.is_contiguous():
+        if w.shape[-1] % QK_K:
+            raise ValueError(f"q4_k: the last dimension {w.shape[-1]} is not a multiple of {QK_K}")
+        flat = w.view(-1)
+        q4_k_inplace_offsets(flat, super_block_offsets(0, flat.numel(), w.device))
+        return w
+    w.copy_(fake_quant(w, fmt))
+    return w
+
+
+# --------------------------------------------------------------------------- llama.cpp Q4_K_M recipe
+
+
+def llama_use_more_bits(i_layer: int, n_layers: int) -> bool:
+    """llama-quant.cpp use_more_bits: the layers whose ffn_down (attn_v) Q4_K_M stores as Q6_K."""
+    return i_layer < n_layers // 8 or i_layer >= 7 * n_layers // 8 or (i_layer - n_layers // 8) % 3 == 2
+
+
+def llama_q4_k_m_type(kind: str, i_layer: int, n_ffn_down: int) -> str:
+    """The llama.cpp Q4_K_M type of a MoE model's (n_expert > 1) weight: ``kind`` in {up, gate, down}
+    (routed or shared expert; ``i_layer`` the block index, ``n_ffn_down`` the number of ffn_down tensors
+    in the GGUF, e.g. 2 per MoE layer with a shared expert)."""
+    if kind == "down" and llama_use_more_bits(i_layer, n_ffn_down):
+        return "q6_k"
+    return "q4_k"
+
+
+# --------------------------------------------------------------------------- QAT state
+
+# parameter-name patterns of the QAT targets (Megatron hybrid / GPT names)
+TARGET_PATTERNS = {
+    "experts": r"\.mlp\.experts\.linear_fc(?P<fc>[12])\.weight\d*$",
+    "shared_experts": r"\.mlp\.shared_experts\.linear_fc(?P<fc>[12])\.weight$",
+    "attention": r"\.self_attention\.(linear_qkv|linear_proj|linear_q\w*|linear_kv\w*|linear_gate)\.weight$",
+    "dense_mlp": r"\.mlp\.linear_fc(?P<fc>[12])\.weight$",
+}
+
+
+@dataclass
+class QATState:
+    """Process-wide QAT settings (configured once from the arguments; the FSDP gather reads them)."""
+
+    fmt: str = "none"  # q4_k_m | q4_k | sym128 | asym32 | q4_0 | ...
+    targets: List[str] = field(default_factory=lambda: ["experts"])
+    start_iter: int = 0
+    q6k_tensors: str = "skip"  # q4_k_m: the tensors llama.cpp stores as Q6_K: skip | q6_k | q4_k
+    n_ffn_down: int = 0
+    iteration: int = 0
+    _formats: Dict[str, Optional[str]] = field(default_factory=dict)
+
+    @property
+    def enabled(self) -> bool:
+        return self.fmt not in ("none", "", None)
+
+    def active(self, lookahead: int = 0) -> bool:
+        """Whether the forward of iteration ``iteration + lookahead`` runs quantized."""
+        return self.enabled and self.iteration + lookahead >= self.start_iter
+
+    def format_of(self, name: str) -> Optional[str]:
+        """The fake-quant format of parameter ``name`` (None: not a target)."""
+        if name in self._formats:
+            return self._formats[name]
+        fmt = None
+        if self.enabled:
+            for tgt in self.targets:
+                m = re.search(TARGET_PATTERNS[tgt], name)
+                if not m:
+                    continue
+                fmt = self.fmt
+                if self.fmt == "q4_k_m":
+                    fc = m.groupdict().get("fc")
+                    layer = re.search(r"layers\.(\d+)\.", name)
+                    kind = "down" if fc == "2" else "up"
+                    fmt = "q4_k"
+                    if layer is not None and llama_q4_k_m_type(kind, int(layer.group(1)), self.n_ffn_down) == "q6_k":
+                        fmt = {"skip": None, "q6_k": "q6_k", "q4_k": "q4_k"}[self.q6k_tensors]
+                break
+        self._formats[name] = fmt
+        return fmt
+
+
+STATE = QATState()
+
+
+def count_ffn_down(hybrid_layer_pattern: Optional[str], num_layers: int, num_moe_experts, shared: bool) -> int:
+    """The number of ffn_down tensors in the model's GGUF (llama.cpp's n_ffn_down)."""
+    if hybrid_layer_pattern:
+        from collections import Counter
+
+        c = Counter(hybrid_layer_pattern.replace("|", ""))
+        return c.get("E", 0) * (2 if shared else 1) + c.get("-", 0)
+    return num_layers * (2 if (num_moe_experts and shared) else 1)
+
+
+def configure(args) -> QATState:
+    """Set STATE from the Megatron arguments (``--qat-*``)."""
+    STATE.fmt = getattr(args, "qat_format", "none") or "none"
+    STATE.targets = list(getattr(args, "qat_targets", None) or ["experts"])
+    STATE.start_iter = int(getattr(args, "qat_start_iter", 0) or 0)
+    STATE.q6k_tensors = getattr(args, "qat_q6k_tensors", "skip") or "skip"
+    STATE.n_ffn_down = count_ffn_down(
+        getattr(args, "hybrid_layer_pattern", None),
+        args.num_layers,
+        getattr(args, "num_experts", None),
+        bool(getattr(args, "moe_shared_expert_intermediate_size", None)),
+    )
+    STATE._formats.clear()
+    for t in STATE.targets:
+        if t not in TARGET_PATTERNS:
+            raise ValueError(f"--qat-targets: unknown target {t!r} (one of {sorted(TARGET_PATTERNS)})")
+    if STATE.enabled and STATE.fmt != "q4_k_m":
+        block_size(STATE.fmt)
+    return STATE
+
+
+def set_iteration(iteration: int) -> None:
+    """Called by the training loop before each step (the start-iteration gate)."""
+    STATE.iteration = int(iteration)
+
+
+def apply_to_params(named: List[tuple], lookahead: int = 0) -> int:
+    """Fake-quantize, in place, the target tensors of ``named`` [(name, tensor)] when QAT is active;
+    returns the number of tensors changed."""
+    if not STATE.active(lookahead):
+        return 0
+    n = 0
+    for name, t in named:
+        fmt = STATE.format_of(name)
+        if fmt is not None and t.numel():
+            fake_quant_(t, fmt)
+            n += 1
+    return n
+
+
+def max_q4_k_error_bound(x: torch.Tensor) -> float:
+    """A loose bound for tests: |Q4_K(x) - x| <= the sub-block range / 15 * 2 (grid step plus the
+    6-bit scale / min quantization)."""
+    xb = x.float().reshape(-1, 32)
+    return float(((xb.amax(-1) - xb.amin(-1).clamp(max=0)) / 15.0 * 2).max())
+
+
+__all__ = [
+    "QK_K",
+    "HAVE_TRITON",
+    "fake_quant",
+    "fake_quant_",
+    "block_size",
+    "bits_per_weight",
+    "q4_k_inplace_offsets",
+    "super_block_offsets",
+    "llama_use_more_bits",
+    "llama_q4_k_m_type",
+    "TARGET_PATTERNS",
+    "QATState",
+    "STATE",
+    "configure",
+    "set_iteration",
+    "apply_to_params",
+    "count_ffn_down",
+]
+
