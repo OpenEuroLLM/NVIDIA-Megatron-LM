@@ -431,6 +431,8 @@ class VLLMWeightSync:
             else:
                 stats, ok, err = self._sync_disk(targets)
             done |= set(ok)
+            for i in ok:  # (before the retry's probe: a finished server is not "restarted")
+                self._pushed[i] = str(self.version)
             failed = [i for i in targets if i not in done] if self.rank == 0 else []
             if self.rank == 0 and (failed or err is not None):
                 self.events.append(f"push attempt {attempt + 1}: failed on servers {failed}: {err!r}")
@@ -440,6 +442,10 @@ class VLLMWeightSync:
             if not self._bcast_int(int(bool(failed)) if self.rank == 0 else 0) or attempt == 1:
                 break
             if self.rank == 0:  # retry over the reachable servers that still lack this version
+                # close a refit the failure left open (begin_refit refuses a second one); the retry
+                # overwrites every tensor
+                self._fanout_tolerant(failed, lambda s: s.post("/finish_weight_update",
+                                                               {"weight_version": "aborted"}))
                 targets = [i for i in self._reachable() if i not in done]
         if self.rank == 0:
             self.live = sorted(done)

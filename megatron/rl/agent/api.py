@@ -154,11 +154,15 @@ def infra_error_rollout(error: str) -> "TokenRollout":
 
 
 async def run_episode_safely(params: "GroupRolloutParams", **kwargs):
-    """``params.run_episode`` with inference outages turned into an ``InfraErrorEpisode``."""
+    """``params.run_episode`` with infrastructure outages turned into an ``InfraErrorEpisode``: no
+    inference server (``InferenceUnavailable``) or any exception whose class sets
+    ``is_infra_error = True`` (e.g. a lost sandbox service, oellm_autoexp.rl.sandbox_service)."""
     try:
         return await params.run_episode(**kwargs)
-    except InferenceUnavailable as exc:
-        return InfraErrorEpisode(error=f"InferenceUnavailable: {exc}")
+    except Exception as exc:  # noqa: BLE001
+        if isinstance(exc, InferenceUnavailable) or getattr(exc, "is_infra_error", False):
+            return InfraErrorEpisode(error=f"{type(exc).__name__}: {exc}")
+        raise
 
 
 async def build_rollout_safely(params: "GroupRolloutParams", episode):
