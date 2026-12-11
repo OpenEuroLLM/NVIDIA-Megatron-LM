@@ -77,7 +77,8 @@ def push(vp_stage, batch) -> None:
     if not enabled():
         return
     did = batch.get("dataset_id") if isinstance(batch, dict) else None
-    _fifo[vp_stage].append(None if did is None else torch.as_tensor(did).detach().view(-1).cpu())
+    # BlendedDataset's dataset_index is int16: index with int64
+    _fifo[vp_stage].append(None if did is None else torch.as_tensor(did).detach().view(-1).cpu().long())
 
 
 def pop(vp_stage):

@@ -201,7 +201,7 @@ def test_loss_group_report():
         datasets = [_M("/d/web/a"), _M("/d/chat_sft/b"), _M("/d/code/c")]
 
     assert loss_groups.bind_datasets(_Blend()) == [1, 0, -1]
-    loss_groups.push(None, {"dataset_id": torch.tensor([1, 0, 2])})
+    loss_groups.push(None, {"dataset_id": torch.tensor([1, 0, 2], dtype=torch.int16)})  # BlendedDataset's dtype
     loss_groups.push(None, {"tokens": torch.zeros(1)})
     g = loss_groups.pop(None)
     assert g.tolist() == [0, 1, -1]
