@@ -22,6 +22,7 @@ import inspect
 import logging
 import math
 import operator
+import os
 import time
 import traceback
 import warnings
@@ -3472,6 +3473,10 @@ class ParamAndGradBuffer:
         If FP8 parameters are utilized, this function will quantize the high-precision
         main weights prior to installation into the model compute weight buffers.
         """
+        fq = _int4_fake_quant()
+        if fq is not None:
+            # --qat-format: after the optimizer step the gathers (prefetch) are for the next iteration
+            fq.STATE.iteration += 1
         dense_param_quantize_kwargs = {
             "model_params": [],
             "main_params": [],
@@ -3617,6 +3622,10 @@ class ParamAndGradBuffer:
 
                 if model_param.numel() > 0:
                     model_param.data.copy_(main_weight.view(model_param.shape))
+                    if wbuf and not (wbuf.is_data_distributed or mbuf.is_data_distributed):
+                        # --qat-format, unsharded compute weights: fake-quantize them in place for the
+                        # next step (sharded buckets are fake-quantized after each all-gather)
+                        _qat_unsharded(self.param_to_name.get(param), model_param)
 
             if has_blockwise_fp8_param:
                 blockwise_fp8_weight_buffers.append(wbuf)
@@ -4600,7 +4609,13 @@ class AllGatherPipeline:
             )
             # fsdp_fp8_param_gather: these buckets are gathered through FP8 below, outside the
             # coalescing manager (their dequantization must run after the collective)
-            fp8_buckets = [b for b in buckets if self._uses_fp8_param_gather(b, bwd)]
+            # --qat-format: buckets with fake-quantized targets take the same separate path (their
+            # fake quantization must run after the collective, on the all-gather stream)
+            fp8_buckets = [
+                b
+                for b in buckets
+                if self._uses_fp8_param_gather(b, bwd) or self._qat_plan(b, bwd) is not None
+            ]
             if fp8_buckets:
                 assert not outer_fsdp_group_param_gather, (
                     "fsdp_fp8_param_gather does not support the DP-Outer (HSDP) parameter gather"
@@ -4758,6 +4773,28 @@ class AllGatherPipeline:
         else:
             return param_group.model_weight_buffer
 
+    def _qat_plan(self, bucket_id, bwd):
+        """--qat-format: (super-block offsets of the bucket's Q4_K targets, [(start, numel, shape, fmt)]
+        of its other targets) for megatron/core/quantization/int4_fake_quant.py, or None (QAT off or not
+        active yet, no target in this bucket, or a bucket that is not sharded: those are fake-quantized
+        once per step in copy_main_weights_to_model_weights)."""
+        fq = _int4_fake_quant()
+        if fq is None or not fq.STATE.active():
+            return None
+        key = self.get_bucket_key(bucket_id, bwd)
+        plans = self.__dict__.setdefault("_qat_plans", {})
+        if key not in plans:
+            plans[key] = _qat_build_plan(fq, self.get_fsdp_buffer(bucket_id, bwd), self.buffer.param_to_name)
+            if plans[key] is not None and torch.distributed.get_rank() == 0:
+                offsets, other = plans[key]
+                print(
+                    f"--qat-format {fq.STATE.fmt}: bucket {bucket_id} (bwd={bwd}): "
+                    f"{offsets.numel()} Q4_K super-blocks, {len(other)} other tensors "
+                    f"{sorted({f for *_, f in other})}",
+                    flush=True,
+                )
+        return plans[key]
+
     def _uses_fp8_param_gather(self, bucket_id, bwd) -> bool:
         """Whether this bucket's weights are all-gathered through FP8 (fsdp_fp8_param_gather)."""
         ddp_config = self.buffer.ddp_config
@@ -4783,6 +4820,8 @@ class AllGatherPipeline:
         fmt = getattr(self.buffer.ddp_config, "fsdp_param_gather_format", "fp8") or "fp8"
         assert fmt in ("fp8", "int4"), f"fsdp_param_gather_format={fmt!r}"
         gather = int4_all_gather_into_tensor if fmt == "int4" else fp8_all_gather_into_tensor
+        if not self._uses_fp8_param_gather(bucket_id, bwd):  # here only for --qat-format
+            gather, fmt = _bf16_all_gather_into_tensor, "bf16"
         bucket_key = self.get_bucket_key(bucket_id, bwd)
         self.bucket_can_be_released[bucket_key] = False
         if self.bucket_status[bucket_key] in (
@@ -4811,6 +4850,9 @@ class AllGatherPipeline:
             input_tensor=wbuf.get_shard_from_local_buffer(),
             group=wbuf.data_parallel_group,
         )
+        plan = self._qat_plan(bucket_id, bwd)
+        if plan is not None:
+            param_gather_event = _qat_apply(bucket.data, plan)
 
         @torch.no_grad()
         def mark_bucket_ready_to_use():
@@ -4866,6 +4908,110 @@ class AllGatherPipeline:
             param_gather_event,
             mark_bucket_ready_to_use,
         )
+
+
+def _int4_fake_quant():
+    """megatron.core.quantization.int4_fake_quant when importable and QAT is configured, else None."""
+    try:
+        from megatron.core.quantization import int4_fake_quant
+    except ImportError:  # megatron_fsdp used without Megatron-Core
+        return None
+    return int4_fake_quant if int4_fake_quant.STATE.enabled else None
+
+
+def _qat_build_plan(fq, wbuf, param_to_name):
+    """The fake-quant plan of one weight buffer's bucket (see AllGatherPipeline._qat_plan)."""
+    if not wbuf.is_data_distributed or wbuf.data.dtype not in (torch.bfloat16, torch.float32):
+        return None
+    sb, other = [], []
+    for p in wbuf.params:
+        name = param_to_name.get(p)
+        fmt = fq.STATE.format_of(name) if name is not None else None
+        if fmt is None:
+            continue
+        item = wbuf.item_index_map[wbuf.param_idx[p]]
+        start = item.global_data_index - wbuf.bucket_index.global_data_index
+        shape = tuple(to_local_if_dtensor(p).shape)
+        if item.size == 0:
+            continue
+        if fmt == "q4_k" and shape[-1] % fq.QK_K == 0 and fq.HAVE_TRITON:
+            sb.append(fq.super_block_offsets(start, item.size, wbuf.device))
+        elif shape[-1] % fq.block_size(fmt) == 0:
+            other.append((start, item.size, shape, fmt))
+        else:
+            logger.warning(f"--qat-format: {name} {shape}: rows not a multiple of the {fmt} block, not quantized")
+    if not sb and not other:
+        return None
+    offsets = torch.cat(sb) if sb else torch.empty(0, dtype=torch.int64, device=wbuf.device)
+    return offsets, other
+
+
+@torch.no_grad()
+def _qat_apply(data: torch.Tensor, plan):
+    """Fake-quantize the plan's weights in the gathered flat bucket ``data``, on the current (all-gather)
+    stream after the gather's own work; returns the handle that orders the consumer after it."""
+    from megatron.core.quantization import int4_fake_quant as fq
+    from .fp8_param_gather import _StreamEvent
+
+    offsets, other = plan
+    check = None
+    if os.environ.get("QAT_CHECK") == "1" and not _QAT_CHECKED:  # one-time self-check (tests)
+        _QAT_CHECKED.append(True)
+        check = data.clone()
+    if offsets.numel():
+        fq.q4_k_inplace_offsets(data, offsets)
+    for start, numel, shape, fmt in other:
+        fq.fake_quant_(data[start : start + numel].view(shape), fmt)
+    if check is not None:
+        _qat_self_check(fq, check, data, offsets, other)
+    event = torch.cuda.Event()
+    event.record()
+    return _StreamEvent(event)
+
+
+_QAT_CHECKED: list = []
+
+
+def _qat_self_check(fq, before, after, offsets, other):
+    """QAT_CHECK=1: compare the in-bucket fake quantization with the torch reference of the formats."""
+    msgs = []
+    if offsets.numel():
+        sb = (offsets[:, None] + torch.arange(fq.QK_K, device=offsets.device)[None]).view(-1)
+        x, y = before[sb].view(-1, fq.QK_K), after[sb].view(-1, fq.QK_K)
+        ref = fq.fake_quant(x, "q4_k")
+        msgs.append(
+            f"q4_k: {offsets.numel()} super-blocks, changed {float((y != x).float().mean()):.3f}, "
+            f"!= torch reference {float((y != ref).float().mean()):.2e}, rel err "
+            f"{float((y.float() - x.float()).norm() / x.float().norm()):.4f}"
+        )
+    for start, numel, shape, fmt in other[:3]:
+        x, y = before[start : start + numel].view(shape), after[start : start + numel].view(shape)
+        ref = fq.fake_quant(x, fmt)
+        msgs.append(f"{fmt} {shape}: != torch reference {float((y != ref).float().mean()):.2e}")
+    print(f"[rank {torch.distributed.get_rank()}] QAT_CHECK " + "; ".join(msgs), flush=True)
+
+
+@torch.no_grad()
+def _bf16_all_gather_into_tensor(output_tensor, input_tensor, group):
+    """A plain all-gather on the current stream with the fp8 gathers' handle interface (--qat-format)."""
+    from .fp8_param_gather import _StreamEvent
+
+    work = torch.distributed.all_gather_into_tensor(output_tensor, input_tensor, group=group, async_op=True)
+    work.wait()  # orders the current stream after the collective (no host block)
+    event = torch.cuda.Event()
+    event.record()
+    return _StreamEvent(event)
+
+
+@torch.no_grad()
+def _qat_unsharded(name, model_param):
+    """--qat-format for an unsharded compute weight: in place, if the next step runs quantized."""
+    fq = _int4_fake_quant()
+    if fq is None or name is None or not fq.STATE.active():
+        return
+    fmt = fq.STATE.format_of(name)
+    if fmt is not None and model_param.shape[-1] % fq.block_size(fmt) == 0:
+        fq.fake_quant_(model_param.data, fmt)
 
 
 @torch.no_grad()

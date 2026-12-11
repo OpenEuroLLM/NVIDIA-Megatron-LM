@@ -292,7 +292,7 @@ if HAVE_TRITON:
         best_err = tl.sum(w * diff * diff, axis=1)
         best_scale = scale
         best_min = mn
-        for i in tl.static_range(21):
+        for i in range(21):  # a real loop: unrolled, 21 iterations of [R, 32] temporaries spill
             num = tl.load(num_ptr + i)
             isc = num / tl.where(deg, 1.0, mx - best_min)  # the C loop's grid moves with the best min
             lv = tl.minimum(tl.maximum(_tl_rint(isc[:, None] * (x - best_min[:, None])), 0.0), 15.0)
@@ -345,16 +345,174 @@ def _q4_k_nums(device) -> torch.Tensor:
     return _NUMS[device]
 
 
-def q4_k_inplace_offsets(buf: torch.Tensor, sb_offsets: torch.Tensor, sb_per_program: int = 4) -> None:
+# One thread per 32-element sub-block, the C code of ggml-quants.c almost verbatim (sequential fp32 sums, no
+# FMA contraction: -fmad=false), so it matches llama.cpp built without contraction bit for bit; the 8 threads
+# of a super-block exchange their scale / min by warp shuffles. ~10x the Triton kernel's speed: the Triton
+# version spends its time in cross-lane reductions (5 per candidate grid).
+_CUDA_SRC = r"""
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
+#include <torch/extension.h>
+
+template <typename T> __device__ inline float ld(const T* p);
+template <> __device__ inline float ld<float>(const float* p) { return *p; }
+template <> __device__ inline float ld<__nv_bfloat16>(const __nv_bfloat16* p) { return __bfloat162float(*p); }
+template <typename T> __device__ inline void st(T* p, float v);
+template <> __device__ inline void st<float>(float* p, float v) { *p = v; }
+template <> __device__ inline void st<__nv_bfloat16>(__nv_bfloat16* p, float v) { *p = __float2bfloat16_rn(v); }
+
+__device__ inline int nearest_int(float v) { return __float2int_rn(v); }
+
+template <typename T>
+__global__ void q4k_kernel(T* buf, const int64_t* offs, int64_t n_sb) {
+    const int64_t g = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t sb = g >> 3;
+    const int j = (int)(g & 7);
+    const bool valid = sb < n_sb;
+    float x[32], w[32];
+    T* p = valid ? buf + offs[sb] + j * 32 : buf;
+    float sum_x2 = 0.f;
+    for (int l = 0; l < 32; ++l) { x[l] = valid ? ld<T>(p + l) : 0.f; sum_x2 += x[l] * x[l]; }
+    const float av_x = sqrtf(sum_x2 / 32);
+    for (int l = 0; l < 32; ++l) w[l] = av_x + fabsf(x[l]);
+    // make_qkx2_quants(32, 15, x, w, L, &min, Laux, -1.f, 0.1f, 20, false)
+    float mn = x[0], mx = x[0], sum_w = w[0], sum_x = sum_w * x[0];
+    for (int i = 1; i < 32; ++i) {
+        if (x[i] < mn) mn = x[i];
+        if (x[i] > mx) mx = x[i];
+        sum_w += w[i];
+        sum_x += w[i] * x[i];
+    }
+    if (mn > 0) mn = 0;
+    float scale, the_min;
+    if (mx == mn) {
+        scale = 0.f; the_min = -mn;
+    } else {
+        float iscale = 15 / (mx - mn);
+        scale = 1 / iscale;
+        float best_error = 0;
+        for (int i = 0; i < 32; ++i) {
+            int l = nearest_int(iscale * (x[i] - mn));
+            l = max(0, min(15, l));
+            float diff = scale * l + mn - x[i];
+            best_error += w[i] * (diff * diff);
+        }
+        for (int is = 0; is <= 20; ++is) {
+            iscale = (-1.f + 0.1f * is + 15) / (mx - mn);
+            float sum_l = 0, sum_l2 = 0, sum_xl = 0;
+            float la[32];  // Laux
+            for (int i = 0; i < 32; ++i) {
+                int l = nearest_int(iscale * (x[i] - mn));
+                l = max(0, min(15, l));
+                la[i] = (float)l;
+                sum_l += w[i] * l;
+                sum_l2 += w[i] * l * l;
+                sum_xl += w[i] * l * x[i];
+            }
+            float D = sum_w * sum_l2 - sum_l * sum_l;
+            if (D > 0) {
+                float this_scale = (sum_w * sum_xl - sum_x * sum_l) / D;
+                float this_min = (sum_l2 * sum_x - sum_l * sum_xl) / D;
+                if (this_min > 0) { this_min = 0; this_scale = sum_xl / sum_l2; }
+                float cur_error = 0;
+                for (int i = 0; i < 32; ++i) {
+                    float diff = this_scale * la[i] + this_min - x[i];
+                    cur_error += w[i] * (diff * diff);
+                }
+                if (cur_error < best_error) { best_error = cur_error; scale = this_scale; mn = this_min; }
+            }
+        }
+        the_min = -mn;
+    }
+    // super-block: max scale / min over the 8 sub-blocks (lanes 8k..8k+7 of the warp)
+    float max_scale = fmaxf(scale, 0.f), max_min = fmaxf(the_min, 0.f);
+    for (int o = 1; o < 8; o <<= 1) {
+        max_scale = fmaxf(max_scale, __shfl_xor_sync(0xffffffff, max_scale, o, 8));
+        max_min = fmaxf(max_min, __shfl_xor_sync(0xffffffff, max_min, o, 8));
+    }
+    if (!valid) return;
+    const float inv_scale = max_scale > 0 ? 63.f / max_scale : 0.f;
+    const float inv_min = max_min > 0 ? 63.f / max_min : 0.f;
+    const int ls = min(63, nearest_int(inv_scale * scale) & 255);
+    const int lm = min(63, nearest_int(inv_min * the_min) & 255);
+    const float d = __half2float(__float2half_rn(max_scale / 63.f));
+    const float dmin = __half2float(__float2half_rn(max_min / 63.f));
+    const float d1 = d * ls, m1 = dmin * lm;
+    for (int ii = 0; ii < 32; ++ii) {
+        float y;
+        if (d1 != 0.f) {
+            int l = nearest_int((x[ii] + m1) / d1);
+            l = max(0, min(15, l));
+            y = d1 * l - m1;
+        } else {
+            y = -m1;
+        }
+        st<T>(p + ii, y);
+    }
+}
+
+void q4k_inplace(torch::Tensor buf, torch::Tensor offs) {
+    const int64_t n = offs.numel();
+    if (n == 0) return;
+    const int threads = 256;
+    const int64_t blocks = (n * 8 + threads - 1) / threads;
+    auto stream = at::cuda::getCurrentCUDAStream();
+    if (buf.scalar_type() == torch::kBFloat16) {
+        q4k_kernel<__nv_bfloat16><<<blocks, threads, 0, stream>>>(
+            reinterpret_cast<__nv_bfloat16*>(buf.data_ptr()), offs.data_ptr<int64_t>(), n);
+    } else {
+        TORCH_CHECK(buf.scalar_type() == torch::kFloat32, "q4k_inplace: bf16 or fp32");
+        q4k_kernel<float><<<blocks, threads, 0, stream>>>(buf.data_ptr<float>(), offs.data_ptr<int64_t>(), n);
+    }
+}
+"""
+_CUDA_EXT = []
+
+
+def _cuda_q4k():
+    """The CUDA Q4_K kernel (compiled once per machine via torch.utils.cpp_extension; None if unavailable
+    or OELLM_Q4K_IMPL=triton)."""
+    import os
+
+    if os.environ.get("OELLM_Q4K_IMPL", "cuda") != "cuda":
+        return None
+    if not _CUDA_EXT:
+        try:
+            from torch.utils.cpp_extension import load_inline
+
+            mod = load_inline(
+                name="oellm_q4k_v2",
+                cpp_sources="void q4k_inplace(torch::Tensor buf, torch::Tensor offs);",
+                cuda_sources="#include <ATen/cuda/CUDAContext.h>\n" + _CUDA_SRC,
+                functions=["q4k_inplace"],
+                extra_cuda_cflags=["-O3", "-fmad=false"],
+                verbose=False,
+            )
+            _CUDA_EXT.append(mod)
+        except Exception as exc:  # no nvcc / compiler: the Triton kernel
+            import warnings
+
+            warnings.warn(f"int4_fake_quant: CUDA Q4_K kernel unavailable ({exc}); using Triton")
+            _CUDA_EXT.append(None)
+    return _CUDA_EXT[0]
+
+
+def q4_k_inplace_offsets(buf: torch.Tensor, sb_offsets: torch.Tensor, sb_per_program: int = 1,
+                         num_warps: int = 4) -> None:
     """Q4_K round trip, in place, of the 256-element super-blocks of the flat CUDA tensor ``buf`` that
     start at the element offsets ``sb_offsets`` (int64, on ``buf``'s device): one launch for any set of
-    weights, e.g. all target parameters of an FSDP bucket."""
+    weights, e.g. all target parameters of an FSDP bucket (the CUDA kernel, else Triton)."""
     n = sb_offsets.numel()
     if n == 0:
         return
-    assert HAVE_TRITON and buf.is_cuda and buf.dtype in (torch.bfloat16, torch.float32, torch.float16)
+    assert buf.is_cuda and buf.dtype in (torch.bfloat16, torch.float32), buf.dtype
+    ext = _cuda_q4k() if buf.dtype in (torch.bfloat16, torch.float32) else None
+    if ext is not None:
+        ext.q4k_inplace(buf, sb_offsets.contiguous())
+        return
+    assert HAVE_TRITON
     grid = (triton.cdiv(n, sb_per_program),)
-    _q4_k_kernel[grid](buf, sb_offsets, _q4_k_nums(buf.device), n, SB=sb_per_program)
+    _q4_k_kernel[grid](buf, sb_offsets, _q4_k_nums(buf.device), n, SB=sb_per_program, num_warps=num_warps)
 
 
 def super_block_offsets(start: int, numel: int, device) -> torch.Tensor:
@@ -482,7 +640,8 @@ def configure(args) -> QATState:
 
 
 def set_iteration(iteration: int) -> None:
-    """Called by the training loop before each step (the start-iteration gate)."""
+    """Called by the training loop before each step (the start-iteration gate). Megatron-FSDP advances it
+    by one when it installs the stepped weights (its gathers from then on are the next step's)."""
     STATE.iteration = int(iteration)
 
 

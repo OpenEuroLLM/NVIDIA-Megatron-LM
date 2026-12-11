@@ -2926,6 +2926,14 @@ def setup_model_and_optimizer(
         torch.distributed.barrier()
         exit()
 
+    # --qat-format: INT4 / llama.cpp weight fake quantization in the Megatron-FSDP gathers (QAT)
+    from megatron.core.quantization import int4_fake_quant
+
+    qat = int4_fake_quant.configure(args)
+    int4_fake_quant.set_iteration(args.iteration)
+    if qat.enabled:
+        print_rank_0(f"> QAT: {qat.fmt} fake quantization of {qat.targets} from iteration {qat.start_iter}"
+                     f" (q6_k tensors: {qat.q6k_tensors}, n_ffn_down {qat.n_ffn_down})")
     return model, optimizer, opt_param_scheduler
 
 
@@ -4965,6 +4973,9 @@ def train(
             continue
 
         args.curr_iteration = iteration
+        from megatron.core.quantization import int4_fake_quant
+
+        int4_fake_quant.set_iteration(iteration)  # --qat-start-iter gate
         # For GRPO, we keep the data for a few epochs. DeepSeekMath paper calls this number $\mu$.
         # It is similar to a PPO epoch.
 
