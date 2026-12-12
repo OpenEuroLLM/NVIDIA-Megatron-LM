@@ -533,6 +533,14 @@ async def adaptive_grouped_rollouts(agent, request) -> AsyncIterator:
         done_count = [0]
 
         def _on_done(_task):
+            # a slot that ended on infrastructure errors only (e.g. a lost sandbox) finished fast
+            # without data: it must not pull the deadline forward for the others
+            try:
+                group = _task.result()
+                if group is not None and len(group) and all(is_infra_error(r) for r in group):
+                    return
+            except BaseException:  # noqa: BLE001 - cancelled / failed: counted as done
+                pass
             done_count[0] += 1
             if done_count[0] == need:
                 stats["deadline_at_groups"] = need

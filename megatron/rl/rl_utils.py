@@ -2565,6 +2565,21 @@ def get_grpo_data_iterator(
         rollouts = get_environment_rollouts(
             model, inference_model, optimizer, grpo_prompts_per_step, grpo_group_size
         )
+        # a collection lost entirely to infrastructure errors (every rollout infra_error, e.g. the
+        # sandbox service or all vLLM servers down) is collected again with the same weights, up
+        # to OELLM_RL_INFRA_RECOLLECT times (default 3) after OELLM_RL_INFRA_WAIT_S (30) s
+        for attempt in range(int(os.environ.get('OELLM_RL_INFRA_RECOLLECT', '3'))):
+            total = sum(len(g) for g in rollouts)
+            if total == 0 or any(not getattr(r, 'infra_error', None) for g in rollouts for r in g):
+                break
+            log_single_rank(logger, logging.WARNING,
+                            f"all {total} rollouts of collection {iteration} had infrastructure errors; "
+                            f"collecting again (attempt {attempt + 1})")
+            _RL_EXTRA_METRICS['infra_recollections'] = attempt + 1
+            time.sleep(float(os.environ.get('OELLM_RL_INFRA_WAIT_S', '30')))
+            rollouts = get_environment_rollouts(
+                model, inference_model, optimizer, grpo_prompts_per_step, grpo_group_size
+            )
         buffered_rollouts, group_stats, example_groups = prepare_data_for_update(
             model=model,
             ref_state_dict=ref_state_dict,
