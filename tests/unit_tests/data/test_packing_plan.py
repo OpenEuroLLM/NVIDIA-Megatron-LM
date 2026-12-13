@@ -105,6 +105,9 @@ def test_plan_coverage_contiguous_range():
     assert plan_coverage(plans, 1499) == 1500  # the step after 1499 is the last planned one
     assert plan_coverage(plans, 1500) is None  # gap 1500-2000: unplanned
     assert plan_coverage(plans, 2100) == 2500
+    # overlapping ranges (plans of disjoint sample sets over the same steps) merge
+    assert plan_coverage([_Meta(0, 500), _Meta(0, 1200), _Meta(500, 1000), _Meta(1200, 1300)], 0) == 1300
+    assert plan_coverage([_Meta(0, 500), _Meta(100, 300)], 0) == 500
 
 
 def test_plan_geometry_must_match_the_run():

@@ -209,16 +209,18 @@ class PackingPlanDataset(torch.utils.data.Dataset):
 
 def plan_coverage(plans, start: int):
     """End of the contiguous planned range that contains the step taken from checkpoint ``start``
-    (plans cover steps from checkpoints [from_ckpt, to_ckpt)), or None if that step is unplanned."""
+    (plans cover steps from checkpoints [from_ckpt, to_ckpt)), or None if that step is unplanned. Plans of
+    disjoint sample sets may overlap in steps (OELLM: chat-aware anneal plans replace the chat samples, text
+    plans the text samples of the same steps): overlapping ranges merge."""
     ranges = sorted((int(p.meta["from_ckpt"]), int(p.meta["to_ckpt"])) for p in plans)
     end = None
     for a, b in ranges:
         if end is None:
             if a <= start < b:
                 end = b
-        elif a == end:
-            end = b
-        elif a > end:
+        elif a <= end:
+            end = max(end, b)
+        else:
             break
     return end
 
