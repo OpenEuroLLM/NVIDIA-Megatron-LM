@@ -1007,6 +1007,10 @@ def save_checkpoint(
                 )
                 state_dict, _ = pack_fsdp_dtensor_optimizer_scalars(state_dict)
                 _save_phase("preprocess_fsdp_dtensor_state_dict")
+                if getattr(args, 'weight_avg_shape', None):  # OELLM online weight averaging
+                    from megatron.training.weight_averaging import get_weight_averager
+
+                    state_dict = get_weight_averager().add_to_save_state_dict(state_dict)
 
             if args.async_save:
                 # FSDP_DCP_SHARED_PLANNER_DATA=1: the planner_data map from one rank per distinct map
@@ -2581,6 +2585,13 @@ def _load_base_checkpoint(
         fs_storage_reader = _MetadataOnceReader(checkpoint_name)
         state_dict_metadata = fs_storage_reader.read_metadata().state_dict_metadata
         _load_phase("read_metadata")
+        _wavg = None
+        if getattr(args, 'weight_avg_shape', None):  # OELLM: reload the weight-averaging accumulator
+            from megatron.training.weight_averaging import get_weight_averager
+
+            _wavg = get_weight_averager()
+            if _wavg is not None:
+                state_dict = _wavg.add_to_load_state_dict(state_dict, state_dict_metadata)
         if gpt_compat_layer_maps is not None:
             from megatron.core.dist_checkpointing.gpt_checkpoint_interop import (
                 retarget_fsdp_state_dict_to_gpt_checkpoint,
@@ -2632,6 +2643,8 @@ def _load_base_checkpoint(
         if raw_model_state_dict is not None:
             state_dict['model'] = raw_model_state_dict
         _load_phase("unpack_restore")
+        if _wavg is not None:
+            _wavg.finish_load(state_dict)
     else:
         raise NotImplementedError(f'checkpoint format {ckpt_format} not supported')
 

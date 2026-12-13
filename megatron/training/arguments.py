@@ -958,6 +958,15 @@ def validate_args(args, defaults={}):
         assert not args.output_z_loss_coeff, \
             "--rl-fused-logprobs: set --output-z-loss-coeff 0 (the fused kernel adds the z-loss to its gradient)"
 
+    if args.weight_avg_shape is not None:
+        assert args.weight_avg_start is not None, '--weight-avg-shape needs --weight-avg-start'
+        assert args.weight_avg_interval > 0, '--weight-avg-interval must be positive'
+        assert 0.0 <= args.weight_avg_floor < 1.0, '--weight-avg-floor is a fraction in [0, 1)'
+        assert args.weight_avg_floor == 0.0 or args.weight_avg_shape in ('1-sqrt', 'linear-decay', 'cosine'), \
+            '--weight-avg-floor applies to the 1-sqrt / linear-decay / cosine shapes'
+        assert 0.0 <= args.weight_avg_ema_beta < 1.0, '--weight-avg-ema-beta is in [0, 1)'
+        assert args.ckpt_format == 'fsdp_dtensor', '--weight-avg-shape needs --ckpt-format fsdp_dtensor'
+
     if args.loss_token_floor:
         assert 0.0 <= args.loss_token_floor <= 1.0, '--loss-token-floor is a fraction in [0, 1]'
         assert not args.calculate_per_token_loss, \
@@ -3938,6 +3947,31 @@ def _add_checkpointing_args(parser):
     group.add_argument('--ckpt-fully-parallel-save', action='store_true',
                        dest='ckpt_fully_parallel_save_deprecated',
                        help='Deprecated: see --no-ckpt-fully-parallel-save.')
+    # OELLM online weight averaging (megatron/training/weight_averaging.py)
+    group.add_argument('--weight-avg-shape', type=str, default=None,
+                       choices=['uniform', 'linear', '1-sqrt', 'linear-decay', 'cosine', 'ema'],
+                       help='OELLM: keep a host-memory average of the model weights over snapshots every '
+                       '--weight-avg-interval iterations from --weight-avg-start to --weight-avg-end, '
+                       'weighted to emulate a decay (1-sqrt / linear-decay / cosine, optionally to '
+                       '--weight-avg-floor x peak), uniform, linear (1:2:..:n) or an EMA; saved with the '
+                       'fsdp_dtensor checkpoint as weight_avg.* (megatron/training/weight_averaging.py).')
+    group.add_argument('--weight-avg-start', type=int, default=None,
+                       help='OELLM: iteration of the first weight-averaging snapshot.')
+    group.add_argument('--weight-avg-interval', type=int, default=50,
+                       help='OELLM: iterations between weight-averaging snapshots.')
+    group.add_argument('--weight-avg-end', type=int, default=None,
+                       help='OELLM: last iteration a snapshot may fall on (default --train-iters).')
+    group.add_argument('--weight-avg-floor', type=float, default=0.0,
+                       help='OELLM: the emulated decay ends at this fraction of the peak (1-sqrt / '
+                       'linear-decay / cosine shapes).')
+    group.add_argument('--weight-avg-ema-beta', type=float, default=0.9,
+                       help='OELLM: --weight-avg-shape ema: acc = beta acc + (1 - beta) theta per snapshot.')
+    group.add_argument('--weight-avg-dtype', type=str, default='fp32', choices=['fp32', 'fp64'],
+                       help='OELLM: dtype of the host accumulator (fp64: bit-identical to an offline '
+                       'merge_megatron.py merge of the same saves).')
+    group.add_argument('--log-lr-groups', action='store_true',
+                       help='OELLM: append every optimizer param group\'s learning rate (and its '
+                       'min_lr / max_lr bounds) to the iteration log line.')
     return parser
 
 

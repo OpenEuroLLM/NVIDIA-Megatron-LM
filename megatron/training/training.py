@@ -2822,6 +2822,10 @@ def setup_model_and_optimizer(
         timers('load-checkpoint', log_level=0).start(barrier=True)
 
         ckpt_pgc = getattr(unwrapped_model[0], "pg_collection", None)
+        if getattr(args, 'weight_avg_shape', None):  # OELLM: the accumulator exists before the load
+            from megatron.training.weight_averaging import init_weight_averager
+
+            init_weight_averager(args, model)
         args.iteration, args.num_floating_point_operations_so_far = load_checkpoint(
             model,
             optimizer,
@@ -4008,6 +4012,10 @@ def training_log(
         # Decoupled_learning_rate should be not None only on first and last pipeline stage.
         if learning_rate is not None:
             log_string += f' learning rate: {learning_rate:.6E} |'
+        if getattr(args, 'log_lr_groups', False):  # OELLM: every param group's lr and bounds
+            from megatron.training.weight_averaging import lr_groups_log_string
+
+            log_string += lr_groups_log_string()
         # AngularMuown's adaptive direction multiplier (radius / hyper schedules), if any
         try:
             from megatron.core.optimizer.emerging_optimizers import ANGULAR_MUOWN_KAPPA
@@ -4517,6 +4525,10 @@ def train(
     """
     args = get_args()
     timers = get_timers()
+    if getattr(args, 'log_lr_groups', False):  # OELLM: the optimizer whose param groups training_log prints
+        from megatron.training.weight_averaging import set_lr_log_optimizer
+
+        set_lr_log_optimizer(optimizer)
     fault_injector_kwargs = {}
     for f in dataclasses.fields(FaultInjectorConfig):
         if hasattr(args, f.name):
@@ -5088,6 +5100,10 @@ def train(
                         cuda_graph_helper.cuda_graph_set_manual_hooks()
 
         iteration += 1
+        if getattr(args, 'weight_avg_shape', None):  # OELLM online weight averaging (weight_averaging.py)
+            from megatron.training.weight_averaging import get_weight_averager
+
+            get_weight_averager().maybe_update(iteration)
 
         # If requested, manually register FSDP communication buffers after a short warmup.
         if (
