@@ -237,3 +237,28 @@ def test_loss_token_floor(fraction):
     # F = 0 returns the count object unchanged (no-op path)
     n = torch.tensor(7, dtype=torch.int)
     assert loss_groups.floored_token_count(full, n, 0.0) is n
+
+
+def test_loss_group_report_per_token():
+    """token_dataset_id (a chat-aware packing plan: whole conversations + text filler in one sequence) attributes
+    every loss token to its own dataset's group; it takes precedence over the sample's dataset_id."""
+    loss_groups.configure(["chat=chat_sft", "web=web"])
+
+    class _M:
+        def __init__(self, path):
+            self.dataset_path = path
+
+    class _Blend:
+        datasets = [_M("/d/web/a"), _M("/d/chat_sft/b"), _M("/d/code/c")]
+
+    loss_groups.bind_datasets(_Blend())
+    tid = torch.tensor([[1, 1, 1, 1, 0, 0], [2, 2, 1, 1, 1, 0]], dtype=torch.int16)  # [mbs 2, seq 6]
+    loss_groups.push(None, {"dataset_id": torch.tensor([1, 2]), "token_dataset_id": tid})
+    g = loss_groups.pop(None)
+    assert g.tolist() == [0, 0, 0, 0, 1, 1, -1, -1, 0, 0, 0, 1]
+    losses = torch.arange(12, dtype=torch.float)
+    mask = torch.tensor([0, 1, 1, 1, 1, 1, 1, 1, 0, 1, 1, 1], dtype=torch.float)
+    r = loss_groups.report(losses, mask, g)
+    assert r["lm loss [chat]"].tolist() == [1 + 2 + 3 + 9 + 10, 5]
+    assert r["lm loss [web]"].tolist() == [4 + 5 + 11, 3]
+    loss_groups.configure(None)

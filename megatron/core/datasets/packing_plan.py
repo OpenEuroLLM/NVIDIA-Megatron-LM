@@ -23,6 +23,13 @@ Boundaries (--packing-plan-boundaries) decide the cu_seqlens of a plan sequence 
 Plan directory format (format 1): slot_bidx.npy (sorted int64 dataset indices), slot_seq.npy (the
 plan sequence of each), seq_ptr.npy (sequence -> segment range), seg_{ds,doc,off,len,group}.npy,
 meta.json {"format": 1, "blend_md5", "seq_length", ...}.
+
+OELLM per-token dataset ids: a plan whose meta.json has "token_dataset_ids": true (the chat-aware
+anneal plans, superproject scripts/posttrain/anneal/build_chat_packing_plan.py: whole conversations of
+one chat dataset + text filler from other datasets in one sequence) makes the wrapper add
+"token_dataset_id" (int16, one per label position: the blend dataset of the predicted token) to EVERY
+sample it serves (unplanned samples: their dataset_id repeated), so --log-loss-groups attributes each
+loss token to its own dataset (megatron/training/loss_groups.py) instead of the first segment's.
 """
 
 import json
@@ -79,6 +86,9 @@ class PackingPlanDataset(torch.utils.data.Dataset):
                 f"{p.path}: plan sequence length {p.meta['seq_length']} != {seq}")
             assert p.meta["blend_md5"] == blend_md5, (
                 f"{p.path}: plan built for blend {p.meta['blend_md5']}, the training dataset is {blend_md5}")
+        # OELLM: per-token dataset ids for mixed-dataset plan sequences (module docstring)
+        self.token_dataset_ids = hasattr(dataset, "datasets") and any(
+            bool(p.meta.get("token_dataset_ids")) for p in self.plans)
         if boundaries != "none" and not self._gpt[0].config.inter_document_masking:
             logger.warning("--packing-plan-boundaries %s has no effect without "
                            "--dataloader-inter-document-masking (plain causal attention)", boundaries)
@@ -164,10 +174,22 @@ class PackingPlanDataset(torch.utils.data.Dataset):
                 out.append(gpt._get_document_weights(int(c), offset=int(o), length=int(n)))
         return numpy.concatenate(out)
 
+    def plan_token_dataset_ids(self, plan: PackingPlan, slot: int) -> numpy.ndarray:
+        """OELLM: the blend dataset of every token of the plan sequence at ``slot`` (len(text))."""
+        s = int(plan.slot_seq[slot])
+        a, b = int(plan.seq_ptr[s]), int(plan.seq_ptr[s + 1])
+        return numpy.repeat(numpy.asarray(plan.seg_ds[a:b]).astype(numpy.int16),
+                            numpy.asarray(plan.seg_len[a:b]).astype(numpy.int64))
+
     def __getitem__(self, idx: Optional[int]) -> Dict[str, torch.Tensor]:
         hit = None if idx is None else self.plan_slot(int(idx))
         if hit is None:
-            return self.dataset[idx]
+            sample = self.dataset[idx]
+            if self.token_dataset_ids and isinstance(sample, dict) and "dataset_id" in sample:
+                n = len(sample["labels"])
+                sample = {**sample, "token_dataset_id": torch.full(
+                    (n,), int(sample["dataset_id"]), dtype=torch.int16)}
+            return sample
         text, lengths, ds = self.plan_sequence(*hit)
         gpt = self._gpt[ds]
         assert len(text) == gpt.config.sequence_length + gpt.config.add_extra_token_to_sequence, (
@@ -176,7 +198,12 @@ class PackingPlanDataset(torch.utils.data.Dataset):
             text, lengths, padding=False, token_weights=self.plan_weights(*hit)
         )
         if hasattr(self.dataset, "datasets"):
-            return {"dataset_id": ds, **sample}
+            sample = {"dataset_id": ds, **sample}
+            if self.token_dataset_ids:
+                tid = self.plan_token_dataset_ids(*hit)
+                # label position i predicts text[i + 1]: its dataset
+                tid = tid[1:] if gpt.config.add_extra_token_to_sequence else tid
+                sample["token_dataset_id"] = torch.from_numpy(numpy.ascontiguousarray(tid))
         return sample
 
 

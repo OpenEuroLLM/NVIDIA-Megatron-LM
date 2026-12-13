@@ -8,6 +8,11 @@ only in the plain ``lm loss``). Per micro-batch, loss_func adds ``lm loss [NAME]
 sum, unmasked tokens] of the group's samples to its report, which training.py reduces like ``lm
 loss`` (token-weighted over the global batch). A group with no tokens in an iteration logs NaN.
 
+Per-token attribution (a packing plan with "token_dataset_ids", packing_plan.py): when the micro-batch
+carries ``token_dataset_id`` (the dataset of every label position) and context parallelism is off, each
+loss token counts for its own dataset's group -- a chat sequence whose gap is filled with text reports
+the chat tokens as chat and the filler as text. Otherwise the sample's dataset_id decides.
+
 Plumbing: the reading rank pushes each micro-batch's dataset ids when it reads it (_read_microbatch
 / get_batch, also the packed-doc-attention prefetch), forward_step pops them in the same order and
 binds them to loss_func. Groups are reported in training mode only (validation has its own per-set
@@ -78,8 +83,20 @@ def push(vp_stage, batch) -> None:
     if not enabled():
         return
     did = batch.get("dataset_id") if isinstance(batch, dict) else None
+    tid = batch.get("token_dataset_id") if isinstance(batch, dict) else None
+    if tid is not None and _context_parallel_size() == 1:
+        did = tid  # per label position (the CP split would cut the losses, not this copy)
     # BlendedDataset's dataset_index is int16: index with int64
     _fifo[vp_stage].append(None if did is None else torch.as_tensor(did).detach().view(-1).cpu().long())
+
+
+def _context_parallel_size() -> int:
+    try:
+        from megatron.training.global_vars import get_args
+
+        return int(getattr(get_args(), "context_parallel_size", 1) or 1)
+    except Exception:  # args not initialized (unit tests)
+        return 1
 
 
 def pop(vp_stage):
@@ -97,12 +114,16 @@ def pop(vp_stage):
 
 def report(losses: torch.Tensor, loss_mask: torch.Tensor, sample_groups) -> Dict[str, torch.Tensor]:
     """{'lm loss [NAME]': [loss sum, unmasked tokens]} of this micro-batch per group; ``losses``
-    and ``loss_mask`` are flat over the micro-batch's samples (equal lengths)."""
+    and ``loss_mask`` are flat over the micro-batch's samples (equal lengths). ``sample_groups`` has
+    one entry per sample, or one per token (per-token dataset ids, same length as ``losses``)."""
     if sample_groups is None or not enabled():
         return {}
     n = sample_groups.numel()
-    per_sample_loss = (losses * loss_mask).view(n, -1).sum(dim=1)
-    per_sample_tok = (loss_mask != 0).view(n, -1).sum(dim=1).float()
+    if n == losses.numel():  # per token
+        per_sample_loss, per_sample_tok = losses * loss_mask, (loss_mask != 0).float()
+    else:
+        per_sample_loss = (losses * loss_mask).view(n, -1).sum(dim=1)
+        per_sample_tok = (loss_mask != 0).view(n, -1).sum(dim=1).float()
     g = sample_groups.to(losses.device)
     out = {}
     for i, name in enumerate(_names):

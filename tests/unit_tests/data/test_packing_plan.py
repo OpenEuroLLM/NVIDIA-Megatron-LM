@@ -8,6 +8,7 @@ import tempfile
 
 import numpy
 import pytest
+import torch
 
 from megatron.core.datasets.gpt_dataset import GPTDataset, GPTDatasetConfig
 from megatron.core.datasets.indexed_dataset import DType, IndexedDataset, IndexedDatasetBuilder
@@ -119,3 +120,40 @@ def test_plan_geometry_must_match_the_run():
         check_plan_geometry([_Meta(0, 500, **{"global_batch_size": 512})], SimpleNamespace(**{**vars(args)}))
     with pytest.raises(AssertionError, match="phase"):
         check_plan_geometry([_Meta(0, 500)], SimpleNamespace(**{**vars(args), "phase_transition_iterations": [100]}))
+
+
+class _OneBlend:
+    """A BlendedDataset stand-in over two copies of the fixture's GPTDataset (dataset ids 0 / 1)."""
+
+    def __init__(self, ds):
+        self.datasets = [ds, ds]
+        self.unique_description_hash = ds.unique_description_hash
+
+    def __len__(self):
+        return len(self.datasets[0])
+
+    def __getitem__(self, i):
+        return {"dataset_id": i % 2, **self.datasets[0][i]}
+
+
+@pytest.mark.parametrize("flag", [False, True])
+def test_token_dataset_ids(gpt, flag):
+    """OELLM: a plan with "token_dataset_ids" makes every served sample carry the dataset of each label position
+    (plan sequences: per segment; unplanned samples: their dataset_id); without the flag nothing is added."""
+    ds, d = gpt
+    p = _plan(ds, d, [1, 3])
+    numpy.save(os.path.join(p, "seg_ds.npy"), numpy.tile(numpy.asarray([0, 1, 1], numpy.int64), 2))
+    meta = json.load(open(os.path.join(p, "meta.json")))
+    meta["token_dataset_ids"] = flag
+    json.dump(meta, open(os.path.join(p, "meta.json"), "w"))
+    wrapped = PackingPlanDataset(_OneBlend(ds), [p], "doc")
+    planned, plain = wrapped[3], wrapped[2]
+    assert planned["dataset_id"] == 0 and plain["dataset_id"] == 0
+    if not flag:
+        assert "token_dataset_id" not in planned and "token_dataset_id" not in plain
+        return
+    # segments 8 (ds 0) + 5 (ds 1) + 4 (ds 1) tokens; label i is text[i + 1]
+    assert planned["token_dataset_id"].tolist() == [0] * 7 + [1] * 9
+    assert planned["token_dataset_id"].dtype == torch.int16
+    assert plain["token_dataset_id"].tolist() == [0] * SEQ
+    assert wrapped[5]["token_dataset_id"].tolist() == [1] * SEQ
