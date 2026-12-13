@@ -428,16 +428,18 @@ if __name__ == "__main__":
                 config=config,
                 pg_collection=pg_collection,
             )
-            # OELLM_RL_FREEZE=experts (small-scale RL validation, rl_validation.md): routed experts keep their
+            # --rl-freeze experts (env OELLM_RL_FREEZE; small-scale RL validation): routed experts keep their
             # weights, so the trainer holds no optimizer state / main grads for them (a 12.8B MoE trains on
             # 2 GPUs next to its vLLM server); attention, CKDA, router, shared experts, Engram gates train
-            if os.environ.get('OELLM_RL_FREEZE') == 'experts':
+            from megatron.rl.settings import rl_setting
+
+            if rl_setting('rl_freeze', args) == 'experts':
                 n = 0
                 for name, p in model.named_parameters():
                     if '.experts.' in name:
                         p.requires_grad_(False)
                         n += p.numel()
-                print_rank_0(f"> OELLM_RL_FREEZE=experts: {n / 1e9:.2f}B routed-expert parameters frozen")
+                print_rank_0(f"> --rl-freeze experts: {n / 1e9:.2f}B routed-expert parameters frozen")
             return model
         else:
             return _gpt_builder(

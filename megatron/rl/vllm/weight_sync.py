@@ -46,6 +46,8 @@ from typing import Iterator
 import torch
 import torch.distributed as dist
 
+from megatron.rl.settings import rl_setting
+
 logger = logging.getLogger(__name__)
 
 _LAYER = re.compile(r"^decoder\.layers\.(\d+)\.")
@@ -208,8 +210,8 @@ class CheckpointLayoutGatherer:
         offset = self.ep_rank * self.local_experts
         groups: dict[int | str | None, list[str]] = defaultdict(list)
         # the MTP head (drafter of the servers' speculative decoding) travels only with
-        # OELLM_RL_PUSH_MTP=1: the servers' refit must route mtp.* to the drafter (rl_validation.md)
-        push_mtp = os.environ.get("OELLM_RL_PUSH_MTP", "0") == "1"
+        # --rl-push-mtp (env OELLM_RL_PUSH_MTP=1): the servers' refit routes mtp.* to the drafter
+        push_mtp = bool(rl_setting("rl_push_mtp", getattr(self, "args", None)))
         for name in sd:
             if _MTP.match(name):
                 if push_mtp:
@@ -291,7 +293,7 @@ class VLLMWeightSync:
     (HTTP error) is dropped from this version; the push is retried once over the rest (the gather
     is a collective, so rank 0 broadcasts the decision). ``self.live`` = the servers that hold
     the pushed version; the rollout interface generates only on those. No reachable server
-    after ``OELLM_RL_VLLM_SERVER_WAIT_S`` (default 600) s: RuntimeError on every rank.
+    after ``--rl-vllm-server-wait-s`` (default 600) s: RuntimeError on every rank.
     Not handled: a server dying in the middle of an NCCL broadcast (the broadcast blocks until
     the distributed timeout); the disk push has no such window.
     """
@@ -314,9 +316,9 @@ class VLLMWeightSync:
         self.live = list(range(len(self.servers)))  # servers holding the pushed version
         self._group: tuple | None = None  # servers of the current NCCL group
         self._pushed: dict[int, str] = {}  # server -> weight version string it got from us
-        self.probe_timeout = float(os.environ.get("OELLM_RL_VLLM_PROBE_TIMEOUT", "10"))
-        self.server_wait_s = float(os.environ.get("OELLM_RL_VLLM_SERVER_WAIT_S", "600"))
-        self.pause_mode = os.environ.get("OELLM_RL_VLLM_PAUSE_MODE", "wait")
+        self.probe_timeout = float(rl_setting("rl_vllm_probe_timeout", self.args))
+        self.server_wait_s = float(rl_setting("rl_vllm_server_wait_s", self.args))
+        self.pause_mode = str(rl_setting("rl_vllm_pause_mode", self.args))
         self.events: list[str] = []  # failure events of the last sync (logged by the caller)
 
     # -- server probing (rank 0)

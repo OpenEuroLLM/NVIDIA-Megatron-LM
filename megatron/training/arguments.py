@@ -3653,6 +3653,44 @@ def _add_rl_args(parser):
                             'running OELLM_MOE_FP8=w8a16).')
     group.add_argument('--rl-vllm-packed-buffer-mb', type=int, default=1024,
                        help='Packed NCCL broadcast buffer (MiB); must match the servers (sent at init).')
+    # OELLM RL switches (megatron/rl/settings.py); each OELLM_RL_* environment variable, when set,
+    # overrides its flag (back-compat of the job scripts and GPU test suites)
+    group.add_argument('--rl-async-max-ahead', type=int, default=0,
+                       help='> 0: full async RL (megatron/rl/async_rollouts.py), at most that many '
+                            'rollout collections in flight ahead of the trainer; 0: synchronous. '
+                            'Env OELLM_RL_ASYNC_MAX_AHEAD.')
+    group.add_argument('--rl-vllm-server-wait-s', type=float, default=600.0,
+                       help='How long a weight push waits for at least one reachable vLLM server '
+                            'before failing (s). Env OELLM_RL_VLLM_SERVER_WAIT_S.')
+    group.add_argument('--rl-vllm-probe-timeout', type=float, default=10.0,
+                       help='Per-server /weight_info probe timeout before a push (s). '
+                            'Env OELLM_RL_VLLM_PROBE_TIMEOUT.')
+    group.add_argument('--rl-vllm-pause-mode', type=str, default='wait',
+                       choices=['wait', 'keep', 'abort'],
+                       help='vLLM pause mode around a synchronous weight push (async RL always '
+                            'uses keep). Env OELLM_RL_VLLM_PAUSE_MODE.')
+    group.add_argument('--rl-vllm-dp-ranks', type=int, default=None,
+                       help='Data-parallel engines per vLLM server for the prefix-cache affinity '
+                            'header (default: the smallest worker count of the endpoint entries). '
+                            'Env OELLM_RL_VLLM_DP_RANKS.')
+    group.add_argument('--rl-vllm-prefix-affinity', action=argparse.BooleanOptionalAction,
+                       default=True,
+                       help='Pin the requests of one prompt group to one DP engine of a server '
+                            '(prefix-cache reuse). Env OELLM_RL_VLLM_AFFINITY (0 = off).')
+    group.add_argument('--rl-state-digest', action='store_true', default=False,
+                       help='Log the RL state digest before every collection (resume tests). '
+                            'Env OELLM_RL_STATE_DIGEST.')
+    group.add_argument('--rl-freeze', type=str, default='none', choices=['none', 'experts'],
+                       help='experts: routed experts get no gradient (small-scale RL validation '
+                            'only). Env OELLM_RL_FREEZE.')
+    group.add_argument('--rl-push-mtp', action='store_true', default=False,
+                       help='Push the MTP head (mtp.*) with the policy weights; the vLLM servers '
+                            'refit their speculative drafter in place. Env OELLM_RL_PUSH_MTP.')
+    group.add_argument('--rl-infra-recollect', type=int, default=3,
+                       help='A collection lost entirely to infrastructure errors is collected '
+                            'again up to this many times. Env OELLM_RL_INFRA_RECOLLECT.')
+    group.add_argument('--rl-infra-wait-s', type=float, default=30.0,
+                       help='Wait before such a re-collection (s). Env OELLM_RL_INFRA_WAIT_S.')
     return parser
 
 def _add_training_args(parser):

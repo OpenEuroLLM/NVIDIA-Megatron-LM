@@ -98,6 +98,7 @@ from megatron.rl.sequence_packing_utils import (
     update_microbatch_calculator,
 )
 from megatron.rl.server.inference.inference_interface_server import InferenceInterfaceServer
+from megatron.rl.settings import rl_setting
 from megatron.training.global_vars import (
     get_args,
     get_tensorboard_writer,
@@ -684,10 +685,10 @@ def get_inference_interface(args, loop, model):
                 # one DP engine per GPU worker of a server (vllm_server.sh: DP x EP, TP 1); the
                 # endpoint entries' worker counts (a server with fewer engines than the header's
                 # X-data-parallel-rank answers 400); mixed counts: the smallest
-                dp_ranks=int(os.environ.get('OELLM_RL_VLLM_DP_RANKS', min(
+                dp_ranks=int(rl_setting('rl_vllm_dp_ranks', args) or min(
                     w for _, w in parse_endpoints(args.rl_vllm_endpoints,
-                                                  getattr(args, 'rl_vllm_workers_per_server', 1) or 1)))),
-                affinity=os.environ.get('OELLM_RL_VLLM_AFFINITY', '1') != '0',
+                                                  getattr(args, 'rl_vllm_workers_per_server', 1) or 1))),
+                affinity=bool(rl_setting('rl_vllm_prefix_affinity', args)),
             )
         )
     if _INFERENCE_INTERFACE is None:
@@ -713,8 +714,9 @@ _RL_EXTRA_METRICS: dict = {}
 
 
 def async_max_ahead() -> int:
-    """OELLM_RL_ASYNC_MAX_AHEAD > 0: full async RL with at most that many batches in flight."""
-    return int(os.environ.get('OELLM_RL_ASYNC_MAX_AHEAD', '0') or 0)
+    """--rl-async-max-ahead (env OELLM_RL_ASYNC_MAX_AHEAD) > 0: full async RL with at most that
+    many batches in flight."""
+    return int(rl_setting('rl_async_max_ahead') or 0)
 
 
 def maybe_restore_rl_state(args, agent) -> None:
@@ -755,8 +757,9 @@ def save_rl_state(iteration: int) -> None:
 
 
 def _log_rl_state_digest(iteration: int) -> None:
-    """OELLM_RL_STATE_DIGEST=1 (resume tests): the RL state digest before each collection."""
-    if os.environ.get('OELLM_RL_STATE_DIGEST') != '1' or _ROLLOUT_AGENT is None:
+    """--rl-state-digest (env OELLM_RL_STATE_DIGEST=1; resume tests): the RL state digest before
+    each collection."""
+    if not rl_setting('rl_state_digest') or _ROLLOUT_AGENT is None:
         return
     from megatron.rl import rl_state
 
@@ -2567,8 +2570,8 @@ def get_grpo_data_iterator(
         )
         # a collection lost entirely to infrastructure errors (every rollout infra_error, e.g. the
         # sandbox service or all vLLM servers down) is collected again with the same weights, up
-        # to OELLM_RL_INFRA_RECOLLECT times (default 3) after OELLM_RL_INFRA_WAIT_S (30) s
-        for attempt in range(int(os.environ.get('OELLM_RL_INFRA_RECOLLECT', '3'))):
+        # to --rl-infra-recollect times (default 3) after --rl-infra-wait-s (30) s
+        for attempt in range(int(rl_setting('rl_infra_recollect'))):
             total = sum(len(g) for g in rollouts)
             if total == 0 or any(not getattr(r, 'infra_error', None) for g in rollouts for r in g):
                 break
@@ -2576,7 +2579,7 @@ def get_grpo_data_iterator(
                             f"all {total} rollouts of collection {iteration} had infrastructure errors; "
                             f"collecting again (attempt {attempt + 1})")
             _RL_EXTRA_METRICS['infra_recollections'] = attempt + 1
-            time.sleep(float(os.environ.get('OELLM_RL_INFRA_WAIT_S', '30')))
+            time.sleep(float(rl_setting('rl_infra_wait_s')))
             rollouts = get_environment_rollouts(
                 model, inference_model, optimizer, grpo_prompts_per_step, grpo_group_size
             )
