@@ -123,6 +123,9 @@ class VLLMRemote(InferenceServer, ReturnsTokens, ReturnsRaw):
     tokenizer_path: str
     model_name: str | None = None
     enable_thinking: bool = True
+    # chat template's mode flag (anneal_hub_actions.md §2): "/think" or "/no_think" in the system turn,
+    # matching enable_thinking (the anneal trains both flagged and unflagged prompts)
+    mode_flag: bool = False
     add_bos: bool = True
     max_concurrency: int = 256
     request_timeout: float = 3600.0
@@ -231,6 +234,8 @@ class VLLMRemote(InferenceServer, ReturnsTokens, ReturnsRaw):
         messages = [m.model_dump() for m in request.prompt]
         kwargs = {"add_generation_prompt": True, "tokenize": True,
                   "enable_thinking": self.enable_thinking}
+        if self.mode_flag:
+            kwargs["mode_flag"] = True
         if request.tools:
             kwargs["tools"] = request.tools
         ids = self._tokenizer.apply_chat_template(messages, **kwargs)

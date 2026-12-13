@@ -3686,6 +3686,9 @@ def _add_rl_args(parser):
                        default=True,
                        help='Pin the requests of one prompt group to one DP engine of a server '
                             '(prefix-cache reuse). Env OELLM_RL_VLLM_AFFINITY (0 = off).')
+    group.add_argument('--rl-vllm-mode-flag', action=argparse.BooleanOptionalAction, default=False,
+                       help='Render rollout prompts with the chat template mode flag ("/think" or "/no_think" in '
+                            'the system turn, matching --rl-vllm-enable-thinking). Env OELLM_RL_VLLM_MODE_FLAG.')
     group.add_argument('--rl-state-digest', action='store_true', default=False,
                        help='Log the RL state digest before every collection (resume tests). '
                             'Env OELLM_RL_STATE_DIGEST.')

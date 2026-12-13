@@ -689,6 +689,7 @@ def get_inference_interface(args, loop, model):
                     w for _, w in parse_endpoints(args.rl_vllm_endpoints,
                                                   getattr(args, 'rl_vllm_workers_per_server', 1) or 1))),
                 affinity=bool(rl_setting('rl_vllm_prefix_affinity', args)),
+                mode_flag=bool(rl_setting('rl_vllm_mode_flag', args)),
             )
         )
     if _INFERENCE_INTERFACE is None:

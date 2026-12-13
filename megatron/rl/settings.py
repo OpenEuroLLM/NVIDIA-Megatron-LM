@@ -17,6 +17,7 @@ ENV_OVERRIDES = {
     'rl_vllm_pause_mode': ('OELLM_RL_VLLM_PAUSE_MODE', 'wait'),
     'rl_vllm_dp_ranks': ('OELLM_RL_VLLM_DP_RANKS', None),
     'rl_vllm_prefix_affinity': ('OELLM_RL_VLLM_AFFINITY', True),
+    'rl_vllm_mode_flag': ('OELLM_RL_VLLM_MODE_FLAG', False),
     'rl_state_digest': ('OELLM_RL_STATE_DIGEST', False),
     'rl_freeze': ('OELLM_RL_FREEZE', 'none'),
     'rl_push_mtp': ('OELLM_RL_PUSH_MTP', False),
