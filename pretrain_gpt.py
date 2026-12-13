@@ -53,6 +53,7 @@ from megatron.core.utils import (
 )
 from megatron.training import get_args, get_timers, inprocess_restart
 from megatron.training import packed_doc_attention as pda
+from megatron.training import loss_groups
 from megatron.training import pretrain, print_rank_0, set_startup_timestamps
 from megatron.training.argument_utils import gpt_config_from_args, pretrain_cfg_container_from_args
 from megatron.training.arguments import core_transformer_config_from_args, parse_and_validate_args
@@ -396,6 +397,8 @@ def loss_func(
 
         num_tokens = loss_mask.sum().clone().detach().to(torch.int)
         report = {'lm loss': torch.cat([loss.clone().detach().view(1), num_tokens.view(1)])}
+        # OELLM --loss-token-floor: the gradient divisor only (the report keeps the true count)
+        num_tokens = loss_groups.floored_token_count(loss_mask, num_tokens, args.loss_token_floor)
 
     # Check individual rank losses are not NaN prior to DP all-reduce.
     rerun_state_machine = get_rerun_state_machine()

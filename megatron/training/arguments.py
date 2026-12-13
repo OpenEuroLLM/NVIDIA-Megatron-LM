@@ -958,6 +958,11 @@ def validate_args(args, defaults={}):
         assert not args.output_z_loss_coeff, \
             "--rl-fused-logprobs: set --output-z-loss-coeff 0 (the fused kernel adds the z-loss to its gradient)"
 
+    if args.loss_token_floor:
+        assert 0.0 <= args.loss_token_floor <= 1.0, '--loss-token-floor is a fraction in [0, 1]'
+        assert not args.calculate_per_token_loss, \
+            '--loss-token-floor sets the micro-batch divisor; drop --calculate-per-token-loss'
+
     if args.perform_rl_step:
         if getattr(args, 'grpo_loss_aggregation', 'legacy') != 'legacy':
             assert args.context_parallel_size == 1, \
@@ -4239,6 +4244,14 @@ def _add_data_args(parser):
                        '<prefix>.lossmask (+ .lossmask.json) wherever a dataset of the blend has that '
                        'sidecar (megatron/core/datasets/loss_mask_sidecar.py): masked chat documents '
                        '(assistant-only loss) blended with plain documents. Other datasets unchanged.')
+    group.add_argument('--loss-token-floor', type=float, default=0.0, metavar='F',
+                       help='OELLM: divide a micro-batch\'s summed loss by max(its loss tokens, '
+                       'ceil(F x its label positions)) instead of its loss tokens. 0 (default): the '
+                       'per-micro-batch mean. 1: a token mean with a constant denominator, so a '
+                       'sparsely masked sample (assistant-only loss on a short answer after a long '
+                       'prompt) is not up-weighted per token; MoE aux / z-loss scaling unchanged '
+                       '(megatron/training/loss_groups.py floored_token_count). Not with '
+                       '--calculate-per-token-loss.')
     group.add_argument('--log-loss-groups', nargs='+', type=str, default=None,
                        metavar='NAME=REGEX',
                        help='OELLM: also log the training loss per group of blend datasets as '

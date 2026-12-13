@@ -16,6 +16,7 @@ counts in no group. Needs tensor-parallel size 1 for the groups to reach the log
 rank 0 reads the data).
 """
 
+import math
 import re
 from collections import defaultdict, deque
 from typing import Dict, List, Optional
@@ -110,3 +111,17 @@ def report(losses: torch.Tensor, loss_mask: torch.Tensor, sample_groups) -> Dict
             [(per_sample_loss * sel).sum(), (per_sample_tok * sel).sum()]
         ).detach()
     return out
+
+
+def floored_token_count(loss_mask: torch.Tensor, num_tokens: torch.Tensor, fraction: float) -> torch.Tensor:
+    """OELLM --loss-token-floor F: the divisor of a micro-batch's summed loss, max(loss tokens,
+    ceil(F x label positions of the micro-batch)). The report keeps the true token count; only the
+    gradient normalization changes. F = 0: unchanged (per-micro-batch mean over loss tokens). F = 1:
+    every loss token weighs 1 / label positions, i.e. a token mean with a constant denominator
+    (equivalent to --calculate-per-token-loss up to a constant factor, but the MoE aux / z / MTP
+    loss scaling stays the per-micro-batch one). In between, a sparsely masked sample (a short answer
+    after a long prompt) is up-weighted per token by at most 1 / F relative to a full sample."""
+    if not fraction:
+        return num_tokens
+    floor = int(math.ceil(fraction * loss_mask.numel()))
+    return torch.clamp(num_tokens, min=floor)

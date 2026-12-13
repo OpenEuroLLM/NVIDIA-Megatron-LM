@@ -377,6 +377,8 @@ def loss_func(
             if sample_groups is None:  # keep the report keys equal across micro-batches
                 sample_groups = torch.full((args.micro_batch_size,), -1, dtype=torch.long)
             report.update(loss_groups.report(losses, loss_mask, sample_groups))
+        # OELLM --loss-token-floor: the gradient divisor only (the report above keeps the true count)
+        num_tokens = loss_groups.floored_token_count(loss_mask, num_tokens, args.loss_token_floor)
 
     # Check individual rank losses are not NaN prior to DP all-reduce.
     rerun_state_machine = get_rerun_state_machine()

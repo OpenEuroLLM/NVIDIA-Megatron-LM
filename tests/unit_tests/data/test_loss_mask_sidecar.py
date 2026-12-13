@@ -213,3 +213,27 @@ def test_loss_group_report():
     assert r["lm loss [web]"].tolist() == [4 + 5 + 6 + 7, 4]
     loss_groups.configure(None)
     assert loss_groups.report(losses, mask, g) == {}
+
+
+@pytest.mark.parametrize("fraction", [0.0, 0.25, 1.0])
+def test_loss_token_floor(fraction):
+    """--loss-token-floor: the divisor is max(loss tokens, ceil(F x label positions)); per-token
+    gradient of a sparse sample (4 loss tokens of 64) vs a full one, as the schedule divides."""
+    L = 64
+    sparse = torch.zeros(L)
+    sparse[-4:] = 1.0
+    full = torch.ones(L)
+    grads = {}
+    for name, mask in (("sparse", sparse), ("full", full)):
+        losses = torch.rand(L, requires_grad=True)
+        n = (mask != 0).sum().to(torch.int)
+        d = loss_groups.floored_token_count(mask, n, fraction)
+        assert int(d) == max(int(n), int(numpy.ceil(fraction * L)))
+        (torch.sum(losses * mask) / torch.clamp(d, min=1)).backward()
+        grads[name] = losses.grad[-1].item()
+    assert grads["full"] == pytest.approx(1 / L)
+    expect = {0.0: 1 / 4, 0.25: 1 / 16, 1.0: 1 / L}[fraction]
+    assert grads["sparse"] == pytest.approx(expect)
+    # F = 0 returns the count object unchanged (no-op path)
+    n = torch.tensor(7, dtype=torch.int)
+    assert loss_groups.floored_token_count(full, n, 0.0) is n
