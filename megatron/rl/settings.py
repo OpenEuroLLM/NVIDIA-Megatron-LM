@@ -23,6 +23,9 @@ ENV_OVERRIDES = {
     'rl_push_mtp': ('OELLM_RL_PUSH_MTP', False),
     'rl_infra_recollect': ('OELLM_RL_INFRA_RECOLLECT', 3),
     'rl_infra_wait_s': ('OELLM_RL_INFRA_WAIT_S', 30.0),
+    # admitted-group mix guard (megatron/rl/mix_guard.py): tolerance in share units, window
+    'rl_mix_guard_tol': ('OELLM_RL_MIX_GUARD_TOL', 0.10),
+    'rl_mix_guard_window': ('OELLM_RL_MIX_GUARD_WINDOW', 8),
 }
 
 

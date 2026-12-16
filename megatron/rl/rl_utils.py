@@ -1592,9 +1592,10 @@ def adaptive_sampling_metrics(stats_by_env: dict[str, dict]) -> dict:
         for key in ('prompts_drawn', 'prompts_resumed', 'rounds', 'samples', 'easy', 'given_up',
                     'carried', 'pending_dropped', 'accepted', 'accepted_first_round',
                     'fallback', 'evicted', 'slots', 'infra_errors', 'deadline_cut',
-                    'deadline_resumed', 'deadline_dropped', 'tldr_conditioned', 'tldr_solved',
+                    'deadline_resumed', 'deadline_dropped', 'groups_emitted',
+                    'tldr_conditioned', 'tldr_solved',
                     'tldr_insights', 'tldr_insight_failures', 'tldr_sft_samples'):
-            total[key] += st[key]
+            total[key] += st.get(key, 0)
         total['finished'] += finished
         samples_per_prompt.extend(st['samples_per_prompt'])
         if finished:
@@ -1620,6 +1621,7 @@ def adaptive_sampling_metrics(stats_by_env: dict[str, dict]) -> dict:
         'deadline_cut_samples': total['deadline_cut'],
         'deadline_resumed_samples': total['deadline_resumed'],
         'deadline_dropped_samples': total['deadline_dropped'],
+        'groups_admitted': total['groups_emitted'],
         'tldr_conditioned_attempts': total['tldr_conditioned'],
         'tldr_solved_attempts': total['tldr_solved'],
         'tldr_insights': total['tldr_insights'],
@@ -1629,6 +1631,30 @@ def adaptive_sampling_metrics(stats_by_env: dict[str, dict]) -> dict:
     if samples_per_prompt:
         metrics['ngu_mean_samples_per_prompt'] = float(np.mean(samples_per_prompt))
         metrics['ngu_max_samples_per_prompt'] = float(np.max(samples_per_prompt))
+    return metrics
+
+
+_MIX_GUARD = None
+_MIX_GUARD_LAST: dict = {}  # the last collection's mix metrics, also sent with the training metrics
+
+
+def group_mix_guard_metrics(stats_by_env: dict[str, dict]) -> dict:
+    """Per-environment share of the admitted groups (this collection and a window) vs the
+    WeightedMultiTask target mix; warns when a deadline run's mix drifts (megatron/rl/mix_guard.py).
+    Called once per collection."""
+    global _MIX_GUARD, _MIX_GUARD_LAST
+    from megatron.rl.mix_guard import MixGuard, group_mix_metrics, target_mix
+    from megatron.rl.settings import rl_setting
+
+    if not stats_by_env:
+        return {}
+    if _MIX_GUARD is None:
+        _MIX_GUARD = MixGuard(tol=rl_setting('rl_mix_guard_tol'),
+                              window=rl_setting('rl_mix_guard_window'))
+    target = target_mix(_ROLLOUT_AGENT)
+    metrics = group_mix_metrics(stats_by_env, target)
+    metrics.update(_MIX_GUARD.update(stats_by_env, target))
+    _MIX_GUARD_LAST = dict(metrics)
     return metrics
 
 
@@ -1783,6 +1809,7 @@ def _collect_rollout_pipeline_metrics() -> dict:
             metrics[f"{env_id}_agent_slots"] = slots
         metrics["multitask_total_pgt"] = dist["total_pgt"]
     metrics.update(adaptive_sampling_metrics(collect_adaptive_stats()))
+    metrics.update(_MIX_GUARD_LAST)
     return metrics
 
 
@@ -2603,7 +2630,9 @@ def get_grpo_data_iterator(
         runtime_state.example_groups = example_groups
         runtime_state.reset_iteration_counters(iteration)
         summary = group_algo_metrics(group_stats)
-        summary.update(adaptive_sampling_metrics(collect_adaptive_stats()))
+        adaptive_stats = collect_adaptive_stats()
+        summary.update(adaptive_sampling_metrics(adaptive_stats))
+        summary.update(group_mix_guard_metrics(adaptive_stats))
         summary['mean_reward'] = float(np.mean([np.mean(g) for g in group_stats.rewards]))
         summary['num_groups'] = len(group_stats.rewards)
         summary['num_samples'] = sum(len(g) for g in group_stats.rewards)
@@ -2666,6 +2695,10 @@ def evaluate_and_print_results_rl(
             if rank == 0:
                 logger.info("Collecting evaluation results...")
                 agent = get_agent(args)
+                if _ASYNC_PRODUCER is None and hasattr(inference_interface, "reset_cut"):
+                    # the last collection's deadline stays set until the next collection starts;
+                    # it must not cut evaluation completions / multi-turn evaluation episodes
+                    inference_interface.reset_cut()
                 request = EvaluationRequest(
                     inference_interface=inference_interface,
                     num_prompts=args.rl_prompts_per_eval,

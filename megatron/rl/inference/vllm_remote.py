@@ -376,6 +376,11 @@ class VLLMRemote(InferenceServer, ReturnsTokens, ReturnsRaw):
     def reset_cut(self) -> None:
         self._cut = False
 
+    def deadline_passed(self) -> bool:
+        """Whether the collection deadline has been reached (multi-turn episodes stop at the next
+        turn boundary instead of starting another turn)."""
+        return self._cut
+
     def _abort_reason(self, gen_ids: list[int]) -> str | None:
         """DUET-style marker-gated abort: no answer marker after abort_after_tokens, or more than
         abort_trailing_tokens after the first marker."""
@@ -405,6 +410,7 @@ class VLLMRemote(InferenceServer, ReturnsTokens, ReturnsRaw):
         self._ensure_client()
         model = await self._resolve_model()
         resume = getattr(request, "resume_from", None)
+        exempt = bool(getattr(request, "ignore_deadline", False))
         if resume is not None:
             prompt_ids = list(resume.token_ids[: resume.prompt_length])
             gen_ids = list(resume.token_ids[resume.prompt_length:])
@@ -446,7 +452,8 @@ class VLLMRemote(InferenceServer, ReturnsTokens, ReturnsRaw):
             gen_ids += new_ids
             logprobs += new_lps
             server_finish = choice.get("finish_reason") or "stop"
-            if server_finish == "abort" and not self._cut:
+            cut = self._cut and not exempt
+            if server_finish == "abort" and not cut:
                 # aborted by a weight push (pause?mode=abort): continue the completion as a new
                 # segment, under the new weights (its epoch is recorded at the next request)
                 self._count("aborted_resumed")
@@ -457,7 +464,7 @@ class VLLMRemote(InferenceServer, ReturnsTokens, ReturnsRaw):
                 finish = "length"
             elif (reason := self._abort_reason(gen_ids)) is not None:
                 finish = reason
-            elif self._cut:
+            elif cut:
                 finish = "deadline"
         text = self._tokenizer.decode(gen_ids, skip_special_tokens=False)
         # Megatron-RL ends a finished single-turn completion in the tokenizer's eod (<eos>), while the

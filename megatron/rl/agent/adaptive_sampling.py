@@ -35,6 +35,21 @@ rounds per collection with carry-over (R = ``ngu_rounds_per_collection``), and u
 ``max_draws_per_group - 1 + ngu_max_samples / K`` without it: dynamic sampling costs collection
 wall time, which is why the paper pairs NGU with asynchronous RL. The give-up coin flips come from
 one RNG per (seed, collection, slot), independent of completion order.
+
+Deadline per environment (``deadline_frac`` > 0). Each agent says how its episodes meet the deadline:
+
+* resumable (``supports_deadline_resume``, default ``supports_resume``: the single-turn default
+  episode; multi-turn tool episodes of oellm_autoexp with ``deadline: resume``): a cut episode is
+  carried with ``deadline_carry`` and continued next collection -- the partial turn through
+  ``resume=<last response>`` (single turn) or the whole episode state through
+  ``resume_episode=<cut episode>`` when the episode carries a ``resume_state``. An episode cut again
+  is carried once more while it stays within the agent's ``deadline_max_staleness`` (default the
+  config's), else masked;
+* exempt: the agent marks its requests ``ignore_deadline``; its episodes are never cut;
+* otherwise the cut episodes are masked (dropped from the group).
+
+Cut episodes that are dropped (masked or too stale) are handed to ``agent.release_cut_episode``
+(if defined) so the agent can free what it kept for the resume (sandbox workspaces).
 """
 
 from __future__ import annotations
@@ -180,6 +195,9 @@ def new_adaptive_stats() -> dict:
         "deadline_cut": 0,
         "deadline_resumed": 0,
         "deadline_dropped": 0,
+        # groups this collection admitted to the batch (with at least one non-infra rollout):
+        # the per-environment share of the batch (rl_utils.group_mix_metrics, mix guard)
+        "groups_emitted": 0,
         "tldr_conditioned": 0,
         "tldr_solved": 0,
         "tldr_insights": 0,
@@ -215,29 +233,69 @@ def _emit(state: PromptState, collection: int, outcome: str, rollouts=None, **ex
 
 
 def _was_cut(episode) -> bool:
+    """A multi-turn episode stopped at a turn boundary sets ``deadline_cut``; a cut generation
+    ends in finish_reason "deadline"."""
+    if getattr(episode, "deadline_cut", False):
+        return True
     responses = getattr(episode, "responses", None)
     return bool(responses) and getattr(responses[-1], "finish_reason", None) == "deadline"
 
 
+def deadline_resumable(agent) -> bool:
+    """Whether the agent's cut episodes can be continued in a later collection."""
+    value = getattr(agent, "supports_deadline_resume", None)
+    if value is None:
+        value = getattr(agent, "supports_resume", False)
+    return bool(value)
+
+
+def deadline_staleness(agent, cfg: AdaptiveSamplingConfig) -> int:
+    """Collections a cut episode may wait (per agent, e.g. long multi-turn episodes)."""
+    value = getattr(agent, "deadline_max_staleness", None)
+    return int(cfg.deadline_max_staleness if value is None else value)
+
+
+async def release_cut_episodes(agent, episodes) -> None:
+    """Free what the agent kept to resume these cut episodes (they will not be continued)."""
+    release = getattr(agent, "release_cut_episode", None)
+    if release is None:
+        return
+    for episode in episodes:
+        try:
+            await release(episode)
+        except Exception as exc:  # noqa: BLE001 - cleanup only (the sandbox TTL removes leftovers)
+            import logging
+
+            logging.getLogger(__name__).warning("releasing a cut episode failed: %s", exc)
+
+
+def _resume_kwargs(prev) -> dict:
+    if getattr(prev, "resume_state", None) is not None:  # multi-turn: the whole episode state
+        return {"resume_episode": prev}
+    return {"resume": prev.responses[-1]}  # single turn: continue the cut completion
+
+
 async def _run_round(state: PromptState, k: int, sem: asyncio.Semaphore,
                      resume: list | None = None) -> tuple[list, list]:
-    """(finished rollouts, cut episodes): k fresh samples, or the given cut episodes resumed."""
+    """(finished rollouts, cut (episode, collection it was first cut in or None)): k fresh
+    samples, or the given cut ``(episode, born)`` pairs resumed."""
 
     from .api import build_rollout_safely, run_episode_safely
 
-    async def one(prev=None):
+    async def one(prev=None, born=None):
         async with sem:
             if prev is None:
                 episode = await run_episode_safely(state.params)
             else:
-                episode = await run_episode_safely(state.params, resume=prev.responses[-1])
+                episode = await run_episode_safely(state.params, **_resume_kwargs(prev))
         if _was_cut(episode):
-            return None, episode
+            return None, (episode, born)
         return await build_rollout_safely(state.params, episode), None
 
-    jobs = [one(ep) for ep in resume] if resume is not None else [one() for _ in range(k)]
+    jobs = ([one(ep, born) for ep, born in resume] if resume is not None
+            else [one() for _ in range(k)])
     out = await asyncio.gather(*jobs)
-    return [r for r, _ in out if r is not None], [e for _, e in out if e is not None]
+    return [r for r, _ in out if r is not None], [c for _, c in out if c is not None]
 
 
 async def _fill_slot(agent, request, cfg: AdaptiveSamplingConfig, collection: int, slot: int,
@@ -258,13 +316,30 @@ async def _fill_slot(agent, request, cfg: AdaptiveSamplingConfig, collection: in
             stats["prompts_resumed"] += 1
             if state.round_cut:
                 # finish the round the deadline interrupted: continue its cut completions
-                fresh = [ep for ep, born in state.round_cut
-                         if collection - born <= cfg.deadline_max_staleness]
-                stats["deadline_dropped"] += len(state.round_cut) - len(fresh)
+                limit = deadline_staleness(agent, cfg)
+                fresh = [(ep, born) for ep, born in state.round_cut if collection - born <= limit]
+                stale = [ep for ep, born in state.round_cut if collection - born > limit]
+                stats["deadline_dropped"] += len(stale)
                 stats["deadline_resumed"] += len(fresh)
+                await release_cut_episodes(agent, stale)
                 state.round_cut = []
                 done, cut = await _run_round(state, k, sem, resume=fresh) if fresh else ([], [])
-                stats["deadline_cut"] += len(cut)  # cut again: masked
+                if cut:
+                    stats["deadline_cut"] += len(cut)
+                    # cut again: carried once more while within the staleness limit, else masked
+                    again = [(ep, born) for ep, born in cut
+                             if cfg.deadline_carry and deadline_resumable(agent)
+                             and collection + 1 - born <= limit]
+                    await release_cut_episodes(
+                        agent, [ep for ep, born in cut if collection + 1 - born > limit
+                                or not (cfg.deadline_carry and deadline_resumable(agent))])
+                    if again:
+                        state.round_done = state.round_done + done
+                        state.round_cut = again
+                        state.carried_at = collection
+                        pending.append(state)
+                        stats["carried"] += 1
+                        return _emit(state, collection, "deadline", rollouts=[])
                 state.round_done, pending_round = [], state.round_done + done
                 state.resumed_round = pending_round
         else:
@@ -286,16 +361,17 @@ async def _fill_slot(agent, request, cfg: AdaptiveSamplingConfig, collection: in
             stats["rounds"] += 1
             if cut:
                 stats["deadline_cut"] += len(cut)
-                if cfg.deadline_carry and getattr(agent, "supports_resume", False):
+                if cfg.deadline_carry and deadline_resumable(agent):
                     # CoPRIS-style: the round continues next collection; this slot emits nothing
                     state.round_done = list(round_rollouts)
-                    state.round_cut = [(ep, collection) for ep in cut]
+                    state.round_cut = [(ep, collection) for ep, _ in cut]
                     state.rounds -= 1
                     state.carried_at = collection
                     pending.append(state)
                     stats["carried"] += 1
                     return _emit(state, collection, "deadline", rollouts=[])
                 # otherwise the cut completions are masked: dropped from the group
+                await release_cut_episodes(agent, [ep for ep, _ in cut])
                 if not round_rollouts:  # past the deadline: stop drawing, emit nothing
                     return _emit(state, collection, "deadline", rollouts=[])
             valid = [r for r in round_rollouts if not is_infra_error(r)]
@@ -329,6 +405,8 @@ async def _fill_slot(agent, request, cfg: AdaptiveSamplingConfig, collection: in
                     while len(pending) > max_pending:
                         dropped = pending.popleft()
                         stats["pending_dropped"] += 1
+                        if dropped.round_cut:
+                            await release_cut_episodes(agent, [ep for ep, _ in dropped.round_cut])
                         stats["samples_per_prompt"].append(dropped.samples)
                     if last_draw:
                         # bounded collection time: the slot emits this (uninformative) round now;
@@ -550,7 +628,10 @@ async def adaptive_grouped_rollouts(agent, request) -> AsyncIterator:
             task.add_done_callback(_on_done)
     try:
         for task in tasks:
-            yield await task
+            group = await task
+            if group is not None and len(group) and not all(is_infra_error(r) for r in group):
+                stats["groups_emitted"] += 1
+            yield group
     finally:
         for task in tasks:
             task.cancel()

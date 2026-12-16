@@ -709,6 +709,15 @@ class TestSegmentedGeneration:
         assert out.policy_epoch == [(0, 0), (2, 3)] and len(out.logprobs) == 6
         assert bodies[1]["prompt"] == [1, 5, 6, 7, 8]
 
+    def test_ignore_deadline_request_is_not_cut(self):
+        r, _ = _remote([[7, 8], [9, 10], [11, 20]], segment_tokens=2)
+        r.cut_now()
+        assert r.deadline_passed()
+        req = _req()
+        req.ignore_deadline = True
+        out = asyncio.run(r.base_generate(req))
+        assert out.finish_reason == "stop" and out.token_ids == [1, 5, 6, 7, 8, 9, 10, 11, 20, 2]
+
     def test_merge_routed_segments(self):
         from megatron.rl.inference.vllm_remote import merge_routed_segments
 
@@ -771,6 +780,129 @@ class TestDeadline:
         agent = _DeadlineAgent()
         (g,) = _collect(agent, _request(1, AdaptiveSamplingConfig(deadline_frac=1.0)))
         assert len(g) == 0 and agent.adaptive_stats["deadline_cut"] == K and not agent._ngu_pending
+
+
+class _MultiTurnDeadlineAgent(RolloutGenerator, GroupedRolloutGenerator):
+    """Episodes carry a ``resume_state`` (multi-turn) and are cut ``cuts`` times before they finish;
+    resumes arrive as ``resume_episode``. Released episodes are recorded."""
+
+    env_id: str = "mt"
+    supports_resume: bool = False  # not the single-turn default episode ...
+    supports_deadline_resume: bool = True  # ... but resumable across the deadline
+    deadline_max_staleness: int | None = None
+
+    def __init__(self, cuts=1, staleness=None, **kw):
+        super().__init__(**kw)
+        self._next, self.cuts, self.released = 0, cuts, []
+        self.deadline_max_staleness = staleness
+
+    async def get_rollout_response(self, request, inference_request):  # pragma: no cover
+        raise NotImplementedError
+
+    async def get_reward_rollouts(self, request):  # pragma: no cover
+        raise NotImplementedError
+
+    async def release_cut_episode(self, episode):
+        self.released.append(episode.resume_state)
+
+    async def prepare_group_rollout(self, request):
+        idx = self._next
+        self._next += 1
+        counter = itertools.count()
+
+        async def run_episode(resume_episode=None, resume=None):
+            assert resume is None, "multi-turn episodes resume as a whole"
+            await asyncio.sleep(0)
+            if resume_episode is None:
+                state = {"i": next(counter), "cuts": 0}
+            else:
+                state = dict(resume_episode.resume_state)
+            if state["cuts"] < self.cuts:
+                state["cuts"] += 1
+                return SimpleNamespace(responses=[SimpleNamespace(finish_reason="stop")],
+                                       deadline_cut=True, resume_state=state)
+            return SimpleNamespace(responses=[SimpleNamespace(finish_reason="stop", i=state["i"])])
+
+        async def build_rollout(ep):
+            i = ep.responses[-1].i
+            return Rollout(trajectory=[f"p{idx}s{i}"], reward=float(i % 2), env_id="mt",
+                           policy_epoch=[[(0, 0)]], kv_cache_epoch=[[(0, 0)]], num_evictions=[0])
+
+        return GroupRolloutParams(run_episode=run_episode, build_rollout=build_rollout)
+
+
+class TestMultiTurnDeadline:
+    CFG = AdaptiveSamplingConfig(deadline_frac=1.0, deadline_carry=True)
+
+    def test_turn_boundary_cut_resumes_whole_episode(self):
+        agent = _MultiTurnDeadlineAgent(cuts=1)
+        (g0,) = _collect(agent, _request(1, self.CFG))
+        assert g0.ngu_outcome == "deadline" and len(g0) == 0 and len(agent._ngu_pending) == 1
+        assert agent.adaptive_stats["groups_emitted"] == 0
+        (g1,) = _collect(agent, _request(1, self.CFG))
+        assert agent.adaptive_stats["deadline_resumed"] == K
+        assert g1.ngu_outcome == "accept" and _ids(g1) == [f"p0s{i}" for i in range(K)]
+        assert agent.adaptive_stats["groups_emitted"] == 1 and not agent.released
+
+    def test_cut_again_recarried_within_agent_staleness(self):
+        agent = _MultiTurnDeadlineAgent(cuts=2, staleness=2)
+        for _ in range(2):
+            (g,) = _collect(agent, _request(1, self.CFG))
+            assert len(g) == 0 and len(agent._ngu_pending) == 1
+        (g,) = _collect(agent, _request(1, self.CFG))
+        assert g.ngu_outcome == "accept" and len(g) == K and not agent.released
+
+    def test_cut_again_beyond_staleness_masked_and_released(self):
+        agent = _MultiTurnDeadlineAgent(cuts=2)  # the config's staleness 1
+        _collect(agent, _request(1, self.CFG))
+        (g,) = _collect(agent, _request(1, self.CFG))
+        # resumed, cut again, too stale to carry: masked, the agent frees the kept state
+        assert len(g) == 0 and len(agent.released) == K
+        # the slot then draws a fresh prompt, which is cut and carried in turn
+        assert agent.adaptive_stats["deadline_cut"] == 2 * K and len(agent._ngu_pending) == 1
+
+    def test_masked_without_carry_released(self):
+        agent = _MultiTurnDeadlineAgent(cuts=1)
+        (g,) = _collect(agent, _request(1, AdaptiveSamplingConfig(deadline_frac=1.0)))
+        assert len(g) == 0 and not agent._ngu_pending and len(agent.released) == K
+
+
+class TestMixGuard:
+    def test_target_and_shares(self):
+        from megatron.rl.mix_guard import group_mix_metrics, target_mix
+
+        wmt = SimpleNamespace(agents=[SimpleNamespace(env_id="math"), SimpleNamespace(env_id="tool"),
+                                      SimpleNamespace(env_id="tool")], weights=[0.5, 0.25, 0.25])
+        assert target_mix(wmt) == {"math": 0.5, "tool": 0.5}
+        assert target_mix(SimpleNamespace(env_id="math")) == {"math": 1.0}
+        m = group_mix_metrics({"math": {"groups_emitted": 3}, "tool": {"groups_emitted": 1}},
+                              {"math": 0.5, "tool": 0.5})
+        assert m["math_group_share"] == 0.75 and m["tool_group_share_target"] == 0.5
+
+    def test_warns_only_on_deadline_skew(self, caplog):
+        from megatron.rl.mix_guard import MixGuard
+
+        target = {"math": 0.5, "tool": 0.5}
+        guard = MixGuard(tol=0.10, window=2, min_groups=8)
+        skew = {"math": {"groups_emitted": 8, "deadline_cut": 0}, "tool": {"groups_emitted": 0}}
+        assert guard.update(skew, target)["group_mix_guard_warn"] == 0  # no deadline: no warning
+        skew["tool"]["deadline_cut"] = 6
+        with caplog.at_level("WARNING"):
+            m = guard.update(skew, target)
+        assert m["group_mix_guard_warn"] == 1 and m["group_mix_max_dev"] == 0.5
+        assert "mix guard" in caplog.text and guard.warnings == 1
+        fair = {"math": {"groups_emitted": 4, "deadline_cut": 2}, "tool": {"groups_emitted": 4}}
+        guard.update(fair, target)
+        m = guard.update(fair, target)  # the skewed collections left the window
+        assert m["group_mix_guard_warn"] == 0 and m["tool_group_share_window"] == 0.5
+
+    def test_rl_utils_metrics_include_admitted_groups(self):
+        from megatron.rl.agent.adaptive_sampling import new_adaptive_stats
+        from megatron.rl.rl_utils import adaptive_sampling_metrics
+
+        st = new_adaptive_stats()
+        st["groups_emitted"] = 3
+        assert adaptive_sampling_metrics({"math": st})["groups_admitted"] == 3
 
 
 # ============================================================================ RLTL;DR

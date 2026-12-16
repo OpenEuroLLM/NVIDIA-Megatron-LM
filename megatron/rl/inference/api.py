@@ -22,6 +22,9 @@ class InferenceRequest(Request):
     # prefix-cache affinity (vllm_remote): requests sharing a key go to the same engine, e.g. all
     # turns of one tool episode; None = the prompt itself (a GRPO group's samples share it)
     affinity_key: str | None = None
+    # never stopped by the collection deadline (a per-environment exemption for episodes that
+    # cannot be resumed across collections, e.g. stateful browser / MCP sessions)
+    ignore_deadline: bool = False
 
 
 class InferenceResponse(BaseModel):
