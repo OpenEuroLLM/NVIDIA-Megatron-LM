@@ -39,6 +39,7 @@ group of one) are quantized in place once per optimizer step, after the main -> 
 
 from __future__ import annotations
 
+import os
 import re
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional
@@ -687,7 +688,121 @@ def fake_quant_(w: torch.Tensor, fmt: str) -> torch.Tensor:
         flat = w.view(-1)
         q4_k_inplace_offsets(flat, super_block_offsets(0, flat.numel(), w.device))
         return w
+    if fmt in FP4_FORMATS and HAVE_TRITON and w.is_cuda and w.is_contiguous() and \
+            os.environ.get("QAT_FP4_TORCH") != "1":
+        return fp4_fake_quant_triton_(w, fmt)
     w.copy_(fake_quant(w, fmt))
+    return w
+
+
+# --------------------------------------------------------------------------- Triton FP4 (QAT speed)
+
+if HAVE_TRITON:
+
+    @triton.jit
+    def _e4m3_code(v):
+        """RNE E4M3 code of fp32 v in [0, 448] (int32), from the fp32 bits (any architecture)."""
+        bits = v.to(tl.int32, bitcast=True)
+        sub = v < 0.015625  # 2^-6: subnormal E4M3, code = rne(v * 2^9)
+        sub_code = _tl_rint(v * 512.0).to(tl.int32)
+        r = (bits + 0x7FFFF + ((bits >> 20) & 1)) >> 20  # mantissa rounded to 3 bits (carry into the exponent)
+        return tl.where(sub, sub_code, r - ((127 - 7) << 3))
+
+    @triton.jit
+    def _e4m3_value(code):
+        """E4M3 code (int32 0..126) -> fp32, exactly (fp16 bits << 7, times 2^8)."""
+        return (code << 7).to(tl.int16).to(tl.float16, bitcast=True).to(tl.float32) * 256.0
+
+    @triton.jit
+    def _e2m1_mag(a):
+        c = (a > 0.25).to(tl.int32)
+        c += (a >= 0.75).to(tl.int32)
+        c += (a > 1.25).to(tl.int32)
+        c += (a >= 1.75).to(tl.int32)
+        c += (a > 2.5).to(tl.int32)
+        c += (a >= 3.5).to(tl.int32)
+        c += (a > 5.0).to(tl.int32)
+        # code -> value exactly: fp16 bits code << 9, times 2^14
+        return (c << 9).to(tl.int16).to(tl.float16, bitcast=True).to(tl.float32) * 16384.0
+
+    @triton.jit
+    def _fp4_fq_kernel(x_ptr, g_ptr, n_blocks, blocks_per_mat, BS: tl.constexpr, NV: tl.constexpr,
+                       MODE: tl.constexpr, LO: tl.constexpr, HI: tl.constexpr, BLK: tl.constexpr):
+        """In-place FP4 round trip of ``n_blocks`` contiguous blocks of BS elements (fp4_rows, bit-exact).
+        NV: nvfp4 (E4M3 scale x the matrix's power-of-two global g_ptr[block // blocks_per_mat]); else MXFP4
+        (MODE 0 OCP floor, 1 rounded up). Candidates LO..HI around the amax scale, least sequential SSE."""
+        pid = tl.program_id(0)
+        b = pid * BLK + tl.arange(0, BLK)
+        bm = b < n_blocks
+        base = b.to(tl.int64) * BS
+        amax = tl.zeros((BLK,), dtype=tl.float32)
+        for j in tl.static_range(BS):
+            xj = tl.load(x_ptr + base + j, mask=bm, other=0.0).to(tl.float32)
+            amax = tl.maximum(amax, tl.abs(xj))
+        if NV:
+            g = tl.load(g_ptr + b // blocks_per_mat, mask=bm, other=1.0)
+            v = tl.minimum(tl.math.div_rn(tl.math.div_rn(amax, 6.0), g), 448.0)
+            c0 = _e4m3_code(v)
+        else:
+            nz = amax > 0
+            safe = tl.where(nz, amax, 1.0)
+            if MODE == 1:
+                r = tl.math.div_rn(safe, 6.0)
+                rb = r.to(tl.int32, bitcast=True)
+                k = ((rb >> 23) & 0xFF) - 127 + ((rb & 0x7FFFFF) != 0).to(tl.int32)
+            else:
+                k = ((safe.to(tl.int32, bitcast=True) >> 23) & 0xFF) - 129
+            c0 = tl.where(nz, k, 0)
+        best_err = tl.zeros((BLK,), dtype=tl.float32)
+        best_s = tl.zeros((BLK,), dtype=tl.float32)
+        for d in tl.static_range(LO, HI + 1):
+            if NV:
+                s = _e4m3_value(tl.minimum(tl.maximum(c0 + d, 0), 126)) * g
+            else:
+                kk = tl.minimum(tl.maximum(c0 + d, -126), 127)
+                s = ((kk + 127) << 23).to(tl.float32, bitcast=True)
+            safe_s = tl.where(s > 0, s, 1.0)
+            err = tl.zeros((BLK,), dtype=tl.float32)
+            for j in tl.static_range(BS):
+                xj = tl.load(x_ptr + base + j, mask=bm, other=0.0).to(tl.float32)
+                y = tl.where(s > 0, _e2m1_mag(tl.math.div_rn(tl.abs(xj), safe_s)), 0.0) * s
+                dj = tl.where(xj < 0, -y, y) - xj
+                if j == 0:
+                    err = dj * dj
+                else:
+                    err = err + dj * dj
+            if d == LO:
+                best_err = err
+                best_s = s
+            else:
+                m = err < best_err
+                best_err = tl.where(m, err, best_err)
+                best_s = tl.where(m, s, best_s)
+        safe_s = tl.where(best_s > 0, best_s, 1.0)
+        for j in tl.static_range(BS):
+            ptr = x_ptr + base + j
+            xj = tl.load(ptr, mask=bm, other=0.0).to(tl.float32)
+            y = tl.where(best_s > 0, _e2m1_mag(tl.math.div_rn(tl.abs(xj), safe_s)), 0.0) * best_s
+            tl.store(ptr, tl.where(xj < 0, -y, y).to(x_ptr.dtype.element_ty), mask=bm)
+
+
+def fp4_fake_quant_triton_(w: torch.Tensor, fmt: str, blk: int = 128) -> torch.Tensor:
+    """In-place FP4 fake quantization of a contiguous CUDA tensor [..., R, K] (bit-exact with fake_quant)."""
+    assert HAVE_TRITON and w.is_cuda and w.is_contiguous() and fmt in FP4_FORMATS
+    k = w.shape[-1]
+    bs = block_size(fmt)
+    if k % bs:
+        raise ValueError(f"{fmt}: the last dimension {k} is not a multiple of {bs}")
+    rows = w.shape[-2] if w.dim() >= 2 else 1
+    nv = fmt.startswith("nvfp4")
+    g = nvfp4_global_scale(w.reshape(-1, rows, k)).reshape(-1).contiguous() if nv else \
+        torch.ones(1, device=w.device)
+    n_blocks = w.numel() // bs
+    lo, hi = {"nvfp4m": (NVFP4_SEARCH[0], NVFP4_SEARCH[-1]),
+              "mxfp4m": (MXFP4_SEARCH[0], MXFP4_SEARCH[-1])}.get(fmt, (0, 0))
+    _fp4_fq_kernel[(triton.cdiv(n_blocks, blk),)](
+        w, g, n_blocks, rows * k // bs, BS=bs, NV=nv, MODE=1 if fmt == "mxfp4u" else 0, LO=lo, HI=hi, BLK=blk,
+        enable_fp_fusion=False)  # mul + add rounded separately, as torch does
     return w
 
 
@@ -830,6 +945,7 @@ __all__ = [
     "fp4_rows",
     "fp4_dequant_rows",
     "nvfp4_global_scale",
+    "fp4_fake_quant_triton_",
     "fake_quant",
     "fake_quant_",
     "block_size",
