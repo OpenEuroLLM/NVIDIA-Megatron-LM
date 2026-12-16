@@ -12,6 +12,17 @@ Formats (blocks run along the last dimension, the GEMM's K, as llama.cpp stores 
 - ``sym<g>``: symmetric INT4 RTN, one fp32 scale ``amax / 7`` per ``g`` elements, levels [-7, 7]
   (the format of megatron_fsdp/int4_param_gather.py and the W4A16 int4 kernels, g = 128).
 - ``asym<g>``: asymmetric INT4 RTN, per ``g`` elements fp32 ``scale = (max - min) / 15`` and ``min``.
+- ``nvfp4``: NVFP4 as served by the oellm vLLM fork (``vllm/model_executor/layers/quantization/utils/oellm_fp4.py``,
+  bit-identical, see ``fp4_rows``): E2M1 values, one E4M3 scale per 16 elements, one per-matrix global scale
+  that is a **power of two** (``2^ceil(log2(amax / (6 * 448)))``), so every dequantized weight
+  ``e2m1 * e4m3 * global`` is exactly representable in bf16 and any kernel (Triton / Marlin W4A16, Blackwell
+  native NVFP4) uses the same weights. 4.5 bits per weight. The global scale is per matrix: the last two
+  dimensions of ``w`` (one expert's ``[2I, h]`` / ``[h, I]``).
+- ``mxfp4``: OCP MXFP4: E2M1 values, one E8M0 scale ``2^(floor(log2(amax)) - 2)`` per 32 elements (values above
+  6x the scale saturate). ``mxfp4u``: the same storage with the scale rounded up (``2^ceil(log2(amax / 6))``,
+  no saturation). 4.25 bits per weight.
+- ``nvfp4m`` / ``mxfp4m``: the same storage, block scales chosen by a least-squares search over a few
+  candidates around the amax scale (``fp4_rows``); the quantizer is free, the format (and kernel) is the same.
 
 ``fake_quant(w, fmt)`` returns the dequantized weights in ``w``'s dtype (the torch references,
 which track the C code operation by operation; they differ from ggml only where C's sequential fp32 sums
@@ -203,8 +214,151 @@ def _asym_rows(x: torch.Tensor, g: int) -> torch.Tensor:
     return (_rint((xb - mn) / scale).clamp_(0, 15) * scale + mn).reshape(x.shape)
 
 
+# --------------------------------------------------------------------------- FP4 (NVFP4 / MXFP4)
+# The serving quantizer of the vLLM fork (oellm_fp4.py) runs exactly these operations; the unit test
+# tests/unit/quant/test_fp4_quant.py checks the two bit for bit.
+
+FP4_FORMATS = ("nvfp4", "nvfp4m", "mxfp4", "mxfp4u", "mxfp4m")
+E2M1_VALUES = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
+NVFP4_E4M3_MAX = 448.0
+
+
+def _e2m1_code(a: torch.Tensor) -> torch.Tensor:
+    """|value| / scale (fp32, >= 0) -> the E2M1 magnitude code 0..7 (round to nearest, ties to even, saturating
+    at 6)."""
+    c = (a > 0.25).to(torch.uint8)
+    c += a >= 0.75
+    c += a > 1.25
+    c += a >= 1.75
+    c += a > 2.5
+    c += a >= 3.5
+    c += a > 5.0
+    return c
+
+
+def _pow2(k: torch.Tensor) -> torch.Tensor:
+    """2^k (fp32, exact: built from the exponent bits) for integer k, clamped to [-126, 127]."""
+    return ((k.to(torch.int32).clamp(-126, 127) + 127) << 23).view(torch.float32)
+
+
+def _ceil_log2(x: torch.Tensor) -> torch.Tensor:
+    """ceil(log2(x)) for x > 0 (exact, via frexp)."""
+    m, e = torch.frexp(x)
+    return torch.where(m == 0.5, e - 1, e)
+
+
+def nvfp4_global_scale(w: torch.Tensor) -> torch.Tensor:
+    """The per-matrix NVFP4 global scale of ``w`` [..., R, K] (fp32, shape ``w.shape[:-2]``): the power of two
+    ``2^ceil(log2(amax / (6 * 448)))``, 1 for an all-zero matrix."""
+    amax = w.detach().abs().amax(dim=(-2, -1)).float()
+    r = amax / (6.0 * NVFP4_E4M3_MAX)
+    return torch.where(amax > 0, _pow2(_ceil_log2(torch.where(amax > 0, r, torch.ones_like(r)))),
+                       torch.ones_like(r))
+
+
+NVFP4_SEARCH = tuple(range(-6, 3))  # nvfp4m: E4M3 scale codes tried around the amax one
+MXFP4_SEARCH = (-1, 0, 1)  # mxfp4m: exponents tried around the OCP one
+
+
+def _sse_seq(d: torch.Tensor) -> torch.Tensor:
+    """Sum of squares over the last dimension in a fixed sequential order (elementwise ops only: the same bits
+    on every device and torch version, so an MSE search picks the same candidate in Megatron and vLLM)."""
+    e = d[..., 0] * d[..., 0]
+    for i in range(1, d.shape[-1]):
+        e = e + d[..., i] * d[..., i]
+    return e
+
+
+def _fp4_codes(xb: torch.Tensor, scale: torch.Tensor):
+    """(magnitude codes [.., bs], dequantized fp32 [.., bs]) of blocks ``xb`` at block scales ``scale``."""
+    safe = torch.where(scale > 0, scale, torch.ones_like(scale))
+    code = _e2m1_code(xb.abs() / safe[..., None])
+    code = torch.where((scale > 0)[..., None], code, torch.zeros_like(code))
+    lut = torch.tensor(E2M1_VALUES, dtype=torch.float32, device=xb.device)
+    y = lut[code.long()] * scale[..., None]
+    return code, torch.where(xb < 0, -y, y)
+
+
+def fp4_rows(x: torch.Tensor, fmt: str, g: Optional[torch.Tensor] = None):
+    """FP4 quantization of rows ``x`` [R, K] (fp32; K a multiple of the block): returns (codes uint8 [R, K]
+    = sign << 3 | magnitude code, block scales uint8 [R, K / block] (E4M3 bits for nvfp4*, E8M0 for mxfp4*),
+    the fp32 dequantization scale per block [R, K / block]). ``g`` [R] or scalar: the nvfp4 global scale of
+    each row's matrix. ``nvfp4`` / ``mxfp4`` / ``mxfp4u`` set the block scale from the block's amax;
+    ``nvfp4m`` / ``mxfp4m`` take the candidate (``NVFP4_SEARCH`` / ``MXFP4_SEARCH`` around it) with the least
+    squared error (first one on ties)."""
+    nv = fmt in ("nvfp4", "nvfp4m")
+    if not nv and fmt not in ("mxfp4", "mxfp4u", "mxfp4m"):
+        raise ValueError(f"not an FP4 format: {fmt!r}")
+    bs = 16 if nv else 32
+    xb = x.reshape(x.shape[0], -1, bs)
+    amax = xb.abs().amax(-1)
+    if nv:
+        g = torch.as_tensor(g, dtype=torch.float32, device=x.device).reshape(-1, 1) if g is not None else \
+            torch.ones(1, 1, device=x.device)
+        s0 = (amax / 6.0 / g).clamp_(max=NVFP4_E4M3_MAX).to(torch.float8_e4m3fn).view(torch.uint8)
+        steps = NVFP4_SEARCH if fmt == "nvfp4m" else (0,)
+        cands = [(s0.to(torch.int16) + d).clamp_(0, 126).to(torch.uint8) for d in steps]
+        to_scale = lambda sb: sb.view(torch.float8_e4m3fn).float() * g  # noqa: E731
+    else:
+        nz = amax > 0
+        safe = torch.where(nz, amax, torch.ones_like(amax))
+        if fmt == "mxfp4u":  # rounded up: amax / scale <= 6, nothing saturates
+            k = _ceil_log2(safe / 6.0)
+        else:  # OCP: floor(log2(amax)) - emax(E2M1) = frexp exponent - 3
+            k = torch.frexp(safe)[1] - 3
+        k = torch.where(nz, k, torch.zeros_like(k))
+        steps = MXFP4_SEARCH if fmt == "mxfp4m" else (0,)
+        cands = [((k + d).clamp(-126, 127) + 127).to(torch.uint8) for d in steps]
+        to_scale = lambda sb: _pow2(sb.to(torch.int32) - 127)  # noqa: E731
+    best = None
+    for sb in cands:
+        scale = to_scale(sb)
+        code, y = _fp4_codes(xb, scale)
+        if len(cands) == 1:
+            best = (sb, scale, code)
+            break
+        err = _sse_seq(y - xb)
+        if best is None:
+            best = (sb, scale, code, err)
+            continue
+        m = err < best[3]
+        best = (torch.where(m, sb, best[0]), torch.where(m, scale, best[1]),
+                torch.where(m[..., None], code, best[2]), torch.where(m, err, best[3]))
+    sbits, scale, code = best[:3]
+    code = code | ((xb < 0).to(torch.uint8) << 3)
+    return code.reshape(x.shape), sbits, scale
+
+
+def fp4_dequant_rows(code: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
+    """codes [R, K] (uint8 sign << 3 | magnitude) x fp32 block scales [R, K / block] -> fp32 [R, K]."""
+    lut = torch.tensor(E2M1_VALUES + tuple(-v for v in E2M1_VALUES), dtype=torch.float32, device=code.device)
+    v = lut[code.long()]
+    bs = code.shape[-1] // scale.shape[-1]
+    return (v.view(code.shape[0], -1, bs) * scale[..., None]).view(code.shape)
+
+
+def _fp4_fake_quant(w: torch.Tensor, fmt: str, chunk_rows: int) -> torch.Tensor:
+    k = w.shape[-1]
+    rows_per = w.shape[-2] if w.dim() >= 2 else 1
+    flat = w.reshape(-1, k)
+    g_rows = None
+    if fmt in ("nvfp4", "nvfp4m"):
+        g = nvfp4_global_scale(w.reshape(-1, rows_per, k)).reshape(-1)
+        g_rows = g.repeat_interleave(rows_per)
+    out = torch.empty_like(flat)
+    for s in range(0, flat.shape[0], chunk_rows):
+        code, _, scale = fp4_rows(flat[s : s + chunk_rows].float(), fmt,
+                                  None if g_rows is None else g_rows[s : s + chunk_rows])
+        out[s : s + chunk_rows] = fp4_dequant_rows(code, scale).to(w.dtype)
+    return out.view(w.shape)
+
+
 def block_size(fmt: str) -> int:
     """The number of contiguous elements along K one block of ``fmt`` covers."""
+    if fmt in ("nvfp4", "nvfp4m"):
+        return 16
+    if fmt in ("mxfp4", "mxfp4u", "mxfp4m"):
+        return 32
     if fmt in ("q4_k", "q6_k"):
         return QK_K
     if fmt in ("q4_0", "q5_0", "q8_0"):
@@ -217,7 +371,8 @@ def block_size(fmt: str) -> int:
 
 def bits_per_weight(fmt: str) -> float:
     """Storage bits per weight (incl. scales) of ``fmt``."""
-    fixed = {"q4_k": 4.5, "q6_k": 6.5625, "q4_0": 4.5, "q5_0": 5.5, "q8_0": 8.5}
+    fixed = {"q4_k": 4.5, "q6_k": 6.5625, "q4_0": 4.5, "q5_0": 5.5, "q8_0": 8.5, "nvfp4": 4.5, "nvfp4m": 4.5,
+             "mxfp4": 4.25, "mxfp4u": 4.25, "mxfp4m": 4.25}
     if fmt in fixed:
         return fixed[fmt]
     kind, g = re.fullmatch(r"(sym|asym)(\d+)", fmt).groups()
@@ -233,6 +388,8 @@ def fake_quant(w: torch.Tensor, fmt: str, chunk_rows: int = 1 << 14) -> torch.Te
     bs = block_size(fmt)
     if k % bs:
         raise ValueError(f"{fmt}: the last dimension {k} is not a multiple of {bs}")
+    if fmt in FP4_FORMATS:
+        return _fp4_fake_quant(w, fmt, chunk_rows)
     m = re.fullmatch(r"(sym|asym)(\d+)", fmt)
     fn = {
         "q4_k": _q4_k_rows,
@@ -669,6 +826,10 @@ def max_q4_k_error_bound(x: torch.Tensor) -> float:
 __all__ = [
     "QK_K",
     "HAVE_TRITON",
+    "FP4_FORMATS",
+    "fp4_rows",
+    "fp4_dequant_rows",
+    "nvfp4_global_scale",
     "fake_quant",
     "fake_quant_",
     "block_size",

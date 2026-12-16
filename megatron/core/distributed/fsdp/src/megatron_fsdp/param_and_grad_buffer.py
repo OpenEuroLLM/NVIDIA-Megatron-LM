@@ -4942,6 +4942,18 @@ def _qat_build_plan(fq, wbuf, param_to_name):
             logger.warning(f"--qat-format: {name} {shape}: rows not a multiple of the {fmt} block, not quantized")
     if not sb and not other:
         return None
+    # adjacent targets of one shape and format (a bucket's experts) as one [n, *shape] view: one call per run
+    # instead of one per expert (every format is per matrix or per row, so the result is the same)
+    merged = []
+    for start, numel, shape, fmt in sorted(other):
+        if merged:
+            s0, n0, sh0, f0 = merged[-1]
+            base = sh0[1:] if len(sh0) == len(shape) + 1 else sh0
+            if f0 == fmt and tuple(base) == tuple(shape) and s0 + n0 == start and len(sh0) == len(shape) + 1:
+                merged[-1] = (s0, n0 + numel, (sh0[0] + 1, *shape), fmt)
+                continue
+        merged.append((start, numel, (1, *shape), fmt))
+    other = merged
     offsets = torch.cat(sb) if sb else torch.empty(0, dtype=torch.int64, device=wbuf.device)
     return offsets, other
 
