@@ -252,7 +252,7 @@ def get_load_checkpoint_path_by_args(args, load_arg='load'):
             iteration, release = read_metadata(tracker_filename)
 
     # Allow user to specify the loaded iteration.
-    if getattr(args, 'ckpt_step', None):
+    if getattr(args, 'ckpt_step', None) is not None:
         iteration = args.ckpt_step
 
     return get_checkpoint_name(load_dir, iteration, release, return_base_dir=True)
@@ -1671,7 +1671,7 @@ def _load_base_checkpoint(
             iteration, release = read_metadata(tracker_filename)
 
     # Allow user to specify the loaded iteration.
-    if getattr(args, 'ckpt_step', None):
+    if getattr(args, 'ckpt_step', None) is not None:
         iteration = args.ckpt_step
 
     # Record the iteration loaded (stored separately from args to avoid

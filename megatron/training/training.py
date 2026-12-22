@@ -3952,6 +3952,37 @@ def train(
             optimizers=[optimizer],
         )
 
+    # Save the initial weights when 0 is in --save-extra-steps (e.g. a Pythia-style step-0
+    # checkpoint for learning-dynamics research). Runs whenever training starts at iteration 0.
+    if args.save and iteration == 0 and 0 in args.save_extra_steps:
+        # Adam creates its moments on the first step, so without them the checkpoint could not
+        # be resumed from. Create them as zeros for this save and drop them again afterwards,
+        # which leaves the first training step exactly as it would have been.
+        zeroed = []
+        pending = [optimizer]
+        while pending:
+            opt = pending.pop()
+            pending += getattr(opt, 'chained_optimizers', [])
+            init_state_fn = getattr(opt, 'init_state_fn', None)
+            inner = getattr(opt, 'optimizer', None)
+            if init_state_fn is None or inner is None:
+                continue
+            params = [p for group in inner.param_groups for p in group['params']]
+            empty = [p for p in params if not inner.state.get(p)]
+            init_state_fn(inner, opt.config)
+            zeroed += [(inner, p) for p in empty]
+        save_checkpoint_and_time(
+            iteration,
+            model,
+            optimizer,
+            opt_param_scheduler,
+            num_floating_point_operations_so_far,
+            checkpointing_context,
+            train_data_iterator=train_data_iterator,
+        )
+        for inner, p in zeroed:
+            inner.state.pop(p, None)
+
     # Run training iterations till done.
     buffered_rollouts = None
     while iteration < args.train_iters:
