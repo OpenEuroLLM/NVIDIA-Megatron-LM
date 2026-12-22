@@ -1599,13 +1599,15 @@ def pretrain(
             p2p_communicator=p2p_communicator,
         )
 
-    wandb_writer = get_wandb_writer()
-    if wandb_writer:
-        wandb_writer.finish()
-
+    # Finalize pending async saves before closing W&B: their finalize step logs the checkpoint
+    # as a W&B artifact, which fails once the run is finished.
     ft_integration.on_checkpointing_start()
     maybe_finalize_async_save(blocking=True, terminate=True)
     ft_integration.on_checkpointing_end(is_async_finalization=True)
+
+    wandb_writer = get_wandb_writer()
+    if wandb_writer:
+        wandb_writer.finish()
 
     one_logger and one_logger.log_metrics(
         {'app_finish_time': one_logger_utils.get_timestamp_in_ms()}
