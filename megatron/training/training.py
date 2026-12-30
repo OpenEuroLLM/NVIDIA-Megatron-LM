@@ -3286,7 +3286,12 @@ def save_checkpoint_and_time(
     for model_chunk in model:
         if hasattr(model_chunk, 'free_overlap_buffers'):
             model_chunk.free_overlap_buffers()
-    torch.cuda.empty_cache()
+    # On ROCm with PYTORCH_HIP_ALLOC_CONF=expandable_segments:True, empty_cache() unmaps the
+    # cached segments but the device memory is not returned (free memory stays the same), and
+    # the next training step can then fail to map its pages back (OOM on LUMI MI250X).
+    # Set MEGATRON_SKIP_CKPT_EMPTY_CACHE=1 to keep the cache through the save.
+    if os.environ.get('MEGATRON_SKIP_CKPT_EMPTY_CACHE', '0') != '1':
+        torch.cuda.empty_cache()
 
     # timer.log() reports the min & max time. We do not need a barrier here.
     timer_key = 'save-checkpoint-non-persistent' if non_persistent_ckpt else 'save-checkpoint'
